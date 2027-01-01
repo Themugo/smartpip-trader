@@ -8,7 +8,7 @@ import logging
 import os
 import uuid
 from typing import Dict, Any, List, Optional
-from datetime import datetime, timezone, timedelta, timezone, timedelta
+from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
 
 logger = logging.getLogger(__name__)
@@ -193,25 +193,20 @@ class TradeJournal:
         since: Optional[str] = None,
         until: Optional[str] = None,
     ) -> List[Dict]:
-        filters, params = [], []
-        if status:
-            filters.append("status=?"); params.append(status)
-        if symbol:
-            filters.append("symbol=?"); params.append(symbol)
-        if regime:
-            filters.append("regime=?"); params.append(regime)
-        if since:
-            filters.append("timestamp >= ?"); params.append(since)
-        if until:
-            filters.append("timestamp <= ?"); params.append(until)
-
-        where = ("WHERE " + " AND ".join(filters)) if filters else ""
-        params.extend([limit, offset])
-
+        # Fixed predicates, with values bound even when filters are omitted.
+        # A customer-supplied symbol/regime is never SQL text.
+        values = tuple(value or None for value in (status, symbol, regime, since, until))
+        params = (*values, limit, offset)
         with self._conn() as conn:
             rows = conn.execute(
-                f"SELECT * FROM trades {where} ORDER BY timestamp DESC LIMIT ? OFFSET ?",
-                params
+                """SELECT * FROM trades
+                WHERE (?1 IS NULL OR status = ?1)
+                  AND (?2 IS NULL OR symbol = ?2)
+                  AND (?3 IS NULL OR regime = ?3)
+                  AND (?4 IS NULL OR timestamp >= ?4)
+                  AND (?5 IS NULL OR timestamp <= ?5)
+                ORDER BY timestamp DESC LIMIT ?6 OFFSET ?7""",
+                params,
             ).fetchall()
         return [self._row_to_dict(r) for r in rows]
 

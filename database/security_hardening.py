@@ -8,6 +8,8 @@ from datetime import datetime
 from typing import Dict, Any, Optional, List
 from contextlib import contextmanager
 import logging
+from sqlalchemy import column, table, select, update
+from sqlalchemy.dialects import sqlite as sqlite_dialect
 
 logger = logging.getLogger(__name__)
 
@@ -261,88 +263,69 @@ class DatabaseSecurity:
             raise ValueError("Invalid database identifier")
         return name
 
+    @staticmethod
+    def _execute_expression(conn, expression):
+        """Compile structured identifiers and bind values on the existing SQLite connection."""
+        compiled = expression.compile(dialect=sqlite_dialect.dialect(paramstyle="named"))
+        return conn.execute(str(compiled), compiled.params)
+
+    @classmethod
+    def _encrypted_columns(cls, conn, table_name, column_name):
+        table_name = cls._checked_identifier(table_name)
+        column_name = cls._checked_identifier(column_name)
+        encrypted_name = cls._checked_identifier(column_name + "_encrypted")
+        # SQLite's table-valued PRAGMA accepts a bound table name. Limit these
+        # administrative operations to actual user tables and existing columns.
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=? AND name NOT LIKE 'sqlite_%'",
+            (table_name,),
+        ).fetchone()
+        columns = {row[0] for row in conn.execute(
+            "SELECT name FROM pragma_table_info(?)", (table_name,)
+        )}
+        if not exists or not {"id", column_name}.issubset(columns):
+            raise ValueError("Unknown table or field")
+        return table(table_name, column("id"), column(column_name), column(encrypted_name)), columns
+
     def create_encrypted_column(self, table_name: str, column_name: str):
-        """
-        Create an encrypted column (store as TEXT, decrypt on access)
-        
-        Args:
-            table_name: Name of the table
-            column_name: Name of the column to encrypt
-        """
-        table_name = self._checked_identifier(table_name)
-        column_name = self._checked_identifier(column_name)
+        """Create the original encrypted column idempotently, using compiler-quoted identifiers."""
         with self.get_connection() as conn:
-            cursor = conn.cursor()
-            
-            # Add column if it doesn't exist
-            cursor.execute(f"""
-                ALTER TABLE {table_name} 
-                ADD COLUMN {column_name}_encrypted TEXT
-            """)
-            
+            target, columns = self._encrypted_columns(conn, table_name, column_name)
+            encrypted = column_name + "_encrypted"
+            if encrypted not in columns:
+                quote = sqlite_dialect.dialect().identifier_preparer.quote_identifier
+                # ALTER TABLE accepts identifiers, not bind values; the compiler
+                # quotes verified schema identifiers and no user SQL is accepted.
+                conn.execute(f"ALTER TABLE {quote(target.name)} ADD COLUMN {quote(encrypted)} TEXT")
             conn.commit()
-            logger.info(f"Created encrypted column: {table_name}.{column_name}_encrypted")
-    
+
     def migrate_to_encrypted(self, table_name: str, column_name: str):
-        """
-        Migrate existing data to encrypted format
-        
-        Args:
-            table_name: Name of the table
-            column_name: Name of the column to encrypt
-        """
-        table_name = self._checked_identifier(table_name)
-        column_name = self._checked_identifier(column_name)
+        """Encrypt existing non-null values without rewriting already encrypted fields."""
         with self.get_connection() as conn:
-            cursor = conn.cursor()
-            
-            # Get existing data
-            cursor.execute(f"SELECT id, {column_name} FROM {table_name}")
-            rows = cursor.fetchall()
-            
-            for row in rows:
-                record_id = row[0]
-                value = row[1]
-                
-                if value:
-                    encrypted = self.encrypt_sensitive_data(str(value))
-                    cursor.execute(f"""
-                        UPDATE {table_name} 
-                        SET {column_name}_encrypted = ? 
-                        WHERE id = ?
-                    """, (encrypted, record_id))
-            
+            target, columns = self._encrypted_columns(conn, table_name, column_name)
+            encrypted = column_name + "_encrypted"
+            if encrypted not in columns:
+                raise ValueError("Encrypted field must be created first")
+            rows = self._execute_expression(conn, select(target.c.id, target.c[column_name]).where(
+                target.c[column_name].is_not(None), target.c[encrypted].is_(None)
+            )).fetchall()
+            for record_id, value in rows:
+                self._execute_expression(conn, update(target).where(target.c.id == record_id).values({
+                    encrypted: self.encrypt_sensitive_data(str(value))
+                }))
             conn.commit()
-            logger.info(f"Migrated {len(rows)} records to encrypted format")
-    
+
     def get_decrypted_value(self, table_name: str, column_name: str, record_id: int) -> str:
-        """
-        Get decrypted value from encrypted column
-        
-        Args:
-            table_name: Name of the table
-            column_name: Name of the column
-            record_id: ID of the record
-            
-        Returns:
-            Decrypted value
-        """
-        table_name = self._checked_identifier(table_name)
-        column_name = self._checked_identifier(column_name)
+        """Read one encrypted field using structured SQL, binding the record identifier."""
         with self.get_connection() as conn:
-            cursor = conn.cursor()
-            
-            cursor.execute(f"""
-                SELECT {column_name}_encrypted FROM {table_name} 
-                WHERE id = ?
-            """, (record_id,))
-            
-            result = cursor.fetchone()
-            
-            if result and result[f"{column_name}_encrypted"]:
-                return self.decrypt_sensitive_data(result[f"{column_name}_encrypted"])
-            
-            return None
+            target, columns = self._encrypted_columns(conn, table_name, column_name)
+            encrypted = column_name + "_encrypted"
+            if encrypted not in columns:
+                raise ValueError("Encrypted field must be created first")
+            result = self._execute_expression(conn, select(target.c[encrypted]).where(
+                target.c.id == record_id
+            )).fetchone()
+            return self.decrypt_sensitive_data(result[0]) if result and result[0] else None
 
 
 class AdminAuditLogger:

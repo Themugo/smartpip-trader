@@ -60,3 +60,50 @@ def test_dataset_minimum_row_filter_handles_unknown_stats(tmp_path):
             metadata=DatasetMetadata(id=dataset_id, name=dataset_id, description="", data_type=DataType.TICK,
                                      latest_statistics=None if rows is None else DataStatistics(row_count=rows)))
     assert [dataset.metadata.id for dataset in manager.search(min_rows=10)] == ["large"]
+
+
+def test_encrypted_column_preserves_existing_schema_and_data(tmp_path):
+    db = DatabaseSecurity(str(tmp_path / "encrypted.db"), encryption_key="test-only-value")
+    with db.get_connection() as conn:
+        conn.execute('CREATE TABLE "select" (id INTEGER PRIMARY KEY, "value" TEXT)')
+        conn.executemany('INSERT INTO "select" (id, "value") VALUES (?, ?)', [(1, "hello"), (2, ""), (3, None)])
+        conn.commit()
+    db.create_encrypted_column("select", "value")
+    db.create_encrypted_column("select", "value")
+    db.migrate_to_encrypted("select", "value")
+    assert db.get_decrypted_value("select", "value", 1) == "hello"
+    assert db.get_decrypted_value("select", "value", 2) == ""
+    assert db.get_decrypted_value("select", "value", 3) is None
+    with db.get_connection() as conn:
+        before = conn.execute('SELECT value_encrypted FROM "select" WHERE id=1').fetchone()[0]
+    db.migrate_to_encrypted("select", "value")
+    with db.get_connection() as conn:
+        assert conn.execute('SELECT value_encrypted FROM "select" WHERE id=1').fetchone()[0] == before
+
+
+def test_third_party_code_never_runs_or_generates_fake_signals(tmp_path):
+    from enterprise.marketplace.sandbox import SandboxExecutor, ExecutionStatus
+    from phase8.sandbox_cluster import StrategySandbox
+    target = tmp_path / "unexpected"
+    code = f"open({str(target)!r}, 'w').write('must not run')"
+    executor = SandboxExecutor()
+    raw = executor.execute("untrusted", "1", code)
+    assert raw.status == ExecutionStatus.FAILED
+    assert executor.execute_strategy("untrusted", "1", code, {}, {})["success"] is False
+    legacy = StrategySandbox()
+    sid = legacy.create_sandbox("untrusted")
+    result = legacy.execute_strategy(sid, code, [])
+    assert not result.success and result.signals_generated == []
+    assert result.trades_executed == 0
+    assert not target.exists()
+    assert not legacy.validate_strategy(code)[0]
+
+
+def test_journal_filters_bind_values(tmp_path):
+    from trading.trade_journal import TradeJournal
+    journal = TradeJournal(str(tmp_path / "journal.db"))
+    first = journal.log_trade("R_100", "DIGITEVEN", 100, 1, 70, "trend", [])
+    journal.log_trade("R_25", "DIGITODD", 200, 1, 70, "range", [])
+    assert [row["id"] for row in journal.get_trades(symbol="R_100", regime="trend")] == [first]
+    assert not journal.get_trades(symbol="R_100' OR 1=1 --")
+    assert len(journal.get_trades()) == 2
