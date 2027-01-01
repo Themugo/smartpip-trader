@@ -12,6 +12,7 @@ import os
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from uuid import uuid4
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
 

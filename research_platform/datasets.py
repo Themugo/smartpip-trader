@@ -667,7 +667,7 @@ class DatasetManager:
         row_count = len(dataset.data) if dataset.data is not None else 0
         checksum = ""
         if dataset.data is not None:
-            checksum = hashlib.md5(pd.util.hash_pandas_object(dataset.data).values).hexdigest()
+            checksum = hashlib.sha256(pd.util.hash_pandas_object(dataset.data).values).hexdigest()
         
         version_obj = DatasetVersion(
             version=version,
@@ -917,9 +917,9 @@ class DatasetManager:
             results = [ds for ds in results if owner.lower() in ds.metadata.owner.lower()]
         
         if min_rows is not None:
-            if ds.metadata.latest_statistics:
-                results = [ds for ds in results 
-                          if ds.metadata.latest_statistics.row_count >= min_rows]
+            results = [ds for ds in results
+                       if ds.metadata.latest_statistics is not None
+                       and ds.metadata.latest_statistics.row_count >= min_rows]
         
         if date_range:
             start, end = date_range

@@ -6,6 +6,8 @@ Automatic recovery and incident response.
 """
 
 import time
+import ast
+import operator
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 from enum import Enum
@@ -204,25 +206,49 @@ class RecoveryManager:
         condition: str,
         metrics: Dict[str, Any]
     ) -> bool:
-        """Evaluate a condition string against metrics"""
-        # Simple condition evaluation
-        # In production, use a safe expression evaluator
-        
+        """Evaluate a bounded, data-only comparison expression, never Python code."""
+        comparators = {ast.Eq: operator.eq, ast.NotEq: operator.ne,
+                       ast.Gt: operator.gt, ast.GtE: operator.ge,
+                       ast.Lt: operator.lt, ast.LtE: operator.le}
+
+        def value(node):
+            if isinstance(node, ast.Constant) and type(node.value) in (bool, int, float, str):
+                return node.value
+            if isinstance(node, ast.Name) and type(metrics.get(node.id)) in (bool, int, float, str):
+                return metrics[node.id]
+            if isinstance(node, ast.Compare):
+                left = value(node.left)
+                for op, right_node in zip(node.ops, node.comparators):
+                    right = value(right_node)
+                    if type(op) not in comparators or not comparators[type(op)](left, right):
+                        return False
+                    left = right
+                return True
+            if isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.And, ast.Or)):
+                fn = all if isinstance(node.op, ast.And) else any
+                return fn(value(part) for part in node.values)
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+                return not value(node.operand)
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+                operand = value(node.operand)
+                if type(operand) in (int, float):
+                    return -operand if isinstance(node.op, ast.USub) else operand
+            raise ValueError("Unsupported recovery condition")
+
         try:
-            # Replace metric names with values
-            expr = condition
-            
-            for key, value in metrics.items():
-                if isinstance(value, (int, float)):
-                    expr = expr.replace(key, str(value))
-                elif isinstance(value, str):
-                    expr = expr.replace(f"'{key}'", f"'{value}'")
-            
-            return eval(expr)
-        except Exception as e:
-            logger.warning(f"Condition evaluation failed: {condition} - {e}")
+            if len(condition) > 1024:
+                return False
+            root = ast.parse(condition, mode="eval").body
+            permitted = (ast.Constant, ast.Name, ast.Load, ast.Compare,
+                         ast.BoolOp, ast.UnaryOp, ast.And, ast.Or, ast.Not,
+                         ast.UAdd, ast.USub, *comparators)
+            if any(not isinstance(node, permitted) for node in ast.walk(root)):
+                return False
+            return bool(value(root))
+        except (SyntaxError, ValueError, TypeError, RecursionError):
+            logger.warning("Invalid recovery condition")
             return False
-    
+
     def get_recovery_history(
         self,
         limit: int = 100

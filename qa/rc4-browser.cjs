@@ -23,9 +23,9 @@ for(const width of [1920,1440,1024,768,390,360]){
    await page.waitForTimeout(80);
    const overflow=await page.evaluate(()=>document.documentElement.scrollWidth>window.innerWidth+1);
    assert.equal(overflow,false,`Overflow at ${width} ${theme} ${nav}`);
+   if([1440,390].includes(width)) await page.screenshot({path:`artifacts/rc4-browser/${width}-${theme}-${nav.toLowerCase()}.png`,fullPage:true});
   }
   await page.getByRole('navigation',{name:'Trading workspaces'}).getByRole('button',{name:'Trade',exact:true}).click();
-  if([1440,390].includes(width))await page.screenshot({path:`artifacts/rc4-browser/${width}-${theme}.png`,fullPage:true});
   console.log('PASS',width,theme,'six public workspace states, no horizontal overflow');
  }
 }

@@ -3,6 +3,7 @@ import json
 import hashlib
 import hmac
 import os
+import re
 from datetime import datetime
 from typing import Dict, Any, Optional, List
 from contextlib import contextmanager
@@ -141,7 +142,7 @@ class DatabaseSecurity:
             changes = None
             if old_values and new_values:
                 changes = json.dumps({
-                    k: {"old": v, "new": new_values.get(k)}
+                    k: {"old": old_values.get(k), "new": new_values.get(k)}
                     for k in set(old_values.keys()) | set(new_values.keys())
                     if old_values.get(k) != new_values.get(k)
                 })
@@ -253,6 +254,13 @@ class DatabaseSecurity:
             
             return [dict(row) for row in rows]
     
+    @staticmethod
+    def _checked_identifier(name: str) -> str:
+        """Permit only conventional SQL identifiers in migration operations."""
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", name):
+            raise ValueError("Invalid database identifier")
+        return name
+
     def create_encrypted_column(self, table_name: str, column_name: str):
         """
         Create an encrypted column (store as TEXT, decrypt on access)
@@ -261,6 +269,8 @@ class DatabaseSecurity:
             table_name: Name of the table
             column_name: Name of the column to encrypt
         """
+        table_name = self._checked_identifier(table_name)
+        column_name = self._checked_identifier(column_name)
         with self.get_connection() as conn:
             cursor = conn.cursor()
             
@@ -281,6 +291,8 @@ class DatabaseSecurity:
             table_name: Name of the table
             column_name: Name of the column to encrypt
         """
+        table_name = self._checked_identifier(table_name)
+        column_name = self._checked_identifier(column_name)
         with self.get_connection() as conn:
             cursor = conn.cursor()
             
@@ -315,6 +327,8 @@ class DatabaseSecurity:
         Returns:
             Decrypted value
         """
+        table_name = self._checked_identifier(table_name)
+        column_name = self._checked_identifier(column_name)
         with self.get_connection() as conn:
             cursor = conn.cursor()
             

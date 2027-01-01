@@ -9,7 +9,7 @@ import logging
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
 from strategy_studio.lifecycle import LifecycleManager, LifecycleMetrics

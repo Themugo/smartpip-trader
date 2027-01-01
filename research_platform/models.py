@@ -457,7 +457,7 @@ class ModelRegistry:
         checksum = ""
         try:
             with open(model_path, "rb") as f:
-                checksum = hashlib.md5(f.read()).hexdigest()
+                checksum = hashlib.sha256(f.read()).hexdigest()
             model_size = os.path.getsize(model_path)
         except Exception:
             model_size = 0

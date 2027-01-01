@@ -16,7 +16,10 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional, Callable
+from typing import Any, Dict, List, Optional, Callable, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from workspace.templates import WorkspaceTemplate
 from collections import deque
 
 logger = logging.getLogger(__name__)

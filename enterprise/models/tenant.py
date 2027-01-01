@@ -10,7 +10,6 @@ Implements secure multi-tenant data isolation with:
 """
 
 import uuid
-import hashlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -272,7 +271,7 @@ class Organization:
         """Generate URL-safe slug from name"""
         slug = name.lower().replace(" ", "-")
         slug = "".join(c if c.isalnum() or c in "-_" else "" for c in slug)
-        suffix = hashlib.md5(str(datetime.now(timezone.utc)).encode()).hexdigest()[:6]
+        suffix = uuid.uuid4().hex[:12]
         return f"{slug}-{suffix}"
     
     @staticmethod

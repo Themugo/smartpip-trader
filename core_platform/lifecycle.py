@@ -6,7 +6,7 @@ Manages application lifecycle phases and startup/shutdown hooks.
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Callable, Dict, List
 

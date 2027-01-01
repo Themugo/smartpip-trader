@@ -168,6 +168,7 @@ plugin = {plugin_name.title().replace("-", "")}Plugin()
 def cmd_validate(args):
     """Validate plugins and strategies"""
     import importlib.util
+    from sdk.plugin import Plugin
     
     errors = []
     warnings = []
