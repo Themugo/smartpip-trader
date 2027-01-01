@@ -17,6 +17,9 @@ CUSTOMER_PATHS = {
     ("POST", "/api/account-context/discover"),
     ("POST", "/api/account-context/select"),
     ("POST", "/api/account-context/disconnect"),
+    ("POST", "/api/account-context/risk"),
+    ("POST", "/api/account-context/emergency-stop"),
+    ("POST", "/api/account-context/reset-stop"),
 }
 
 

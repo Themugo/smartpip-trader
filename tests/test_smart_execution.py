@@ -179,3 +179,124 @@ async def test_deriv_connection_rejects_real_url_when_demo_only(monkeypatch):
     conn.demo_only = True
     with pytest.raises(PermissionError):
         await conn._get_authenticated_ws_url()
+
+
+@pytest.mark.parametrize("changes", [
+    {"win_probability": float("nan")}, {"win_probability": 1.2},
+    {"payout": float("inf")}, {"stake": 0}, {"risk_score": float("nan")},
+    {"min_probability": float("nan")}, {"min_expected_value": float("inf")},
+])
+def test_approval_abstains_on_unusable_financial_inputs(changes):
+    args = {"win_probability": .75, "payout": 1.9, "stake": 1}
+    args.update(changes)
+    assert not TradeApprover().approve(**args).approved
+
+
+class NonExecutingBrokerFixture:
+    authorized = True
+    account_id = "demo-fixture"
+    session_generation = 1
+
+    def __init__(self):
+        self.calls = []
+        self.handlers = {}
+        self.buy_failure = None
+        self.next_quote = 0
+
+    def add_handler(self, name, callback):
+        self.handlers[name] = callback
+
+    async def request(self, payload, timeout=8):
+        self.calls.append(payload)
+        if payload.get("proposal"):
+            self.next_quote += 1
+            return {"proposal": {"id": f"fixture-{self.next_quote}", "ask_price": 1, "payout": 1.9}}
+        if payload.get("buy"):
+            if self.buy_failure:
+                raise self.buy_failure
+            return {"buy": {"contract_id": 100, "buy_price": 1, "payout": 1.9}}
+        if payload.get("proposal_open_contract"):
+            return {"proposal_open_contract": {"contract_id": 100, "status": "open"}}
+        raise AssertionError("Unexpected fixture call")
+
+
+async def fixture_quote(adapter):
+    return await adapter.get_proposal(symbol="R_100", contract_type="DIGITEVEN", amount=1,
+                                      currency="USD", duration=1, duration_unit="t")
+
+
+@pytest.mark.asyncio
+async def test_quote_owned_by_adapter_and_session():
+    from trading.deriv_execution import DerivExecutionAdapter
+    conn = NonExecutingBrokerFixture()
+    adapter = DerivExecutionAdapter(conn)
+    quote = await fixture_quote(adapter)
+    with pytest.raises(PermissionError):
+        await DerivExecutionAdapter(conn).buy(quote)
+    conn.session_generation += 1
+    with pytest.raises(PermissionError):
+        await adapter.buy(quote)
+    assert not any("buy" in p for p in conn.calls)
+
+
+@pytest.mark.asyncio
+async def test_expired_quote_and_read_only_sell_are_denied():
+    from trading.deriv_execution import DerivExecutionAdapter
+    conn = NonExecutingBrokerFixture()
+    adapter = DerivExecutionAdapter(conn, quote_ttl_seconds=.001)
+    quote = await fixture_quote(adapter)
+    await asyncio.sleep(.01)
+    with pytest.raises(PermissionError):
+        await adapter.buy(quote)
+    with pytest.raises(PermissionError):
+        await DerivExecutionAdapter(conn, read_only=True).sell("100")
+    assert not any("buy" in p or "sell" in p for p in conn.calls)
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_purchase_blocks_all_retries_and_other_quotes():
+    from trading.deriv_execution import DerivExecutionAdapter
+    conn = NonExecutingBrokerFixture()
+    adapter = DerivExecutionAdapter(conn)
+    first, second = await fixture_quote(adapter), await fixture_quote(adapter)
+    conn.buy_failure = asyncio.TimeoutError()
+    with pytest.raises(asyncio.TimeoutError):
+        await adapter.buy(first)
+    assert adapter.reconciliation_required
+    with pytest.raises(PermissionError):
+        await adapter.buy(first)
+    with pytest.raises(PermissionError):
+        await adapter.buy(second)
+    with pytest.raises(PermissionError):
+        await fixture_quote(adapter)
+    assert sum("buy" in p for p in conn.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_consumed_quote_cannot_be_reused_and_open_exposure_remains_on_timeout():
+    from trading.deriv_execution import DerivExecutionAdapter
+    conn = NonExecutingBrokerFixture()
+    adapter = DerivExecutionAdapter(conn)
+    quote = await fixture_quote(adapter)
+    trade = await adapter.buy(quote)
+    with pytest.raises(PermissionError):
+        await adapter.buy(quote)
+    conn.account_id = "other-fixture"
+    with pytest.raises(PermissionError):
+        await adapter.watch_contract(trade.contract_id, timeout=.01)
+    conn.account_id = "demo-fixture"
+    with pytest.raises(asyncio.TimeoutError):
+        await adapter.watch_contract(trade.contract_id, timeout=.01)
+    assert trade.contract_id in adapter.get_open_contracts()
+    assert adapter.reconciliation_required
+
+
+def test_read_only_connection_accepts_valid_market_requests_not_mutations():
+    from core.connection import DerivConnection
+    conn = DerivConnection(read_only=True)
+    conn._check_read_only({"active_symbols": "brief", "product_type": "basic"})
+    conn._check_read_only({"proposal": 1, "amount": 1, "basis": "stake", "currency": "USD",
+                           "underlying_symbol": "R_100", "duration": 1, "duration_unit": "t", "contract_type": "DIGITEVEN"})
+    for payload in ({"ticks": "R_100", "buy": "x"}, {"balance": 1, "portfolio": 1}, {"proposal": 1, "sell": 1}):
+        with pytest.raises(PermissionError):
+            conn._check_read_only(payload)

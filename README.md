@@ -1,6 +1,6 @@
 # SmartPip Trader v4.0
 
-> **RC4 Phase 12 draft — read-only containment.** The candidate provides a public market terminal and authenticated, expiring Deriv account discovery snapshots. Broker sessions, orders, real trading and automation are not certified or enabled. Do not promote to production until the release blockers in [Phase 12 evidence](docs/phase12/RELEASE-CANDIDATE.md) are resolved. Historical feature lists and API examples below describe the existing codebase, not certified customer access. The authoritative backend and account authorization boundaries are documented in Phase 12.
+> **RC4 Phase 12 draft — read-only containment.** The candidate provides a public market terminal and authenticated, durable account ownership and expiring Deriv account discovery snapshots, account-specific risk preferences and emergency-stop state (migration not applied to production). Broker sessions, orders, real trading and automation are not certified or enabled. Do not promote to production until the release blockers in [Phase 12 evidence](docs/phase12/RELEASE-CANDIDATE.md) are resolved. Historical feature lists and API examples below describe the existing codebase, not certified customer access. The authoritative backend and account authorization boundaries are documented in Phase 12.
 
 **AI-powered trading platform for Deriv Volatility Indices** — React frontend, FastAPI backend, Supabase edge functions, ensemble ML, and institutional-grade risk management.
 
@@ -34,7 +34,7 @@ The Vite/React frontend is deployed as a static application (for example on Verc
 pip install -r requirements.txt
 
 # Start server
-uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+uvicorn main:app --host 127.0.0.1 --port 8000 --reload
 
 # Open in browser
 open http://localhost:8000

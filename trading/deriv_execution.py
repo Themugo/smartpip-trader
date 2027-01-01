@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from dataclasses import dataclass, asdict
 from typing import Any, Dict, Optional
@@ -72,13 +73,32 @@ def required_win_probability(payout: float, stake: float) -> float:
 class DerivExecutionAdapter:
     """One canonical execution adapter for the live trading system."""
 
-    def __init__(self, connection, read_only: bool = False):
+    def __init__(self, connection, read_only: bool = False, quote_ttl_seconds: float = 10.0):
         self.connection = connection
         self.read_only = read_only
         self._open_contracts: Dict[str, DerivTrade] = {}
+        self._contract_accounts: Dict[str, Any] = {}
+        self._sell_pending = set()
         self._contract_waiters: Dict[str, asyncio.Event] = {}
         self._contract_latest: Dict[str, Dict[str, Any]] = {}
         self._handlers_registered = False
+        if not math.isfinite(quote_ttl_seconds) or not 0 < quote_ttl_seconds <= 30:
+            raise ValueError("Invalid quote lifetime")
+        self._quote_ttl = quote_ttl_seconds
+        self._issued_quotes = {}
+        self._used_quotes = set()
+        self._reconciliation_required = False
+
+    @property
+    def reconciliation_required(self) -> bool:
+        """An ambiguous submission may have succeeded. No new order until independently reconciled."""
+        return self._reconciliation_required
+
+    def _session_identity(self):
+        return (getattr(self.connection, "account_id", None),
+                getattr(self.connection, "session_generation", None),
+                id(getattr(self.connection, "websocket", self.connection)))
+
 
     async def _ensure_handlers(self):
         if self._handlers_registered:
@@ -89,7 +109,10 @@ class DerivExecutionAdapter:
     async def _on_contract_update(self, message: Dict[str, Any]):
         contract = message.get("proposal_open_contract") or {}
         cid = str(contract.get("contract_id")) if contract.get("contract_id") is not None else None
-        if not cid:
+        if not cid or cid not in self._open_contracts:
+            return
+        if self._contract_accounts.get(cid) != getattr(self.connection, "account_id", None):
+            self._reconciliation_required = True
             return
         self._contract_latest[cid] = contract
         if cid in self._contract_waiters and self._is_terminal(contract):
@@ -117,8 +140,10 @@ class DerivExecutionAdapter:
     ) -> DerivProposal:
         if not self.connection.authorized:
             raise PermissionError("Deriv session is not authorized")
-        if amount <= 0:
-            raise ValueError("Trade amount must be positive")
+        if not math.isfinite(amount) or amount <= 0:
+            raise ValueError("Trade amount must be finite and positive")
+        if self._reconciliation_required:
+            raise PermissionError("Previous submission requires reconciliation")
         if duration <= 0:
             raise ValueError("Duration must be positive")
         payload: Dict[str, Any] = {
@@ -135,94 +160,163 @@ class DerivExecutionAdapter:
             payload["barrier"] = str(barrier)
         if prediction is not None:
             payload["prediction"] = str(prediction)
+        session = self._session_identity()
         response = await self.connection.request(payload, timeout=timeout)
+        if session != self._session_identity() or not self.connection.authorized:
+            raise PermissionError("Broker session changed during quote")
         if response.get("error"):
-            raise RuntimeError(response["error"].get("message", "Proposal failed"))
+            raise RuntimeError("Broker rejected proposal")
         proposal = response.get("proposal") or {}
         proposal_id = proposal.get("id")
         if proposal_id is None:
             raise RuntimeError("Deriv returned no proposal id")
         ask = float(proposal.get("ask_price", proposal.get("display_value", 0)) or 0)
         payout = float(proposal.get("payout", 0) or 0)
-        if ask <= 0 or payout <= 0:
+        if not all(math.isfinite(v) and v > 0 for v in (ask, payout)) or ask > amount + 1e-9:
             raise RuntimeError("Deriv proposal returned unusable pricing")
-        spot = proposal.get("spot")
-        return DerivProposal(
-            id=str(proposal_id),
-            ask_price=ask,
-            payout=payout,
-            spot=float(spot) if spot is not None else None,
-            proposal_raw=proposal,
-        )
+        for key, expected in (("underlying_symbol", symbol), ("contract_type", contract_type.upper()), ("currency", currency)):
+            if proposal.get(key) is not None and str(proposal[key]) != expected:
+                raise RuntimeError("Broker quote context mismatch")
+        spot = float(proposal["spot"]) if proposal.get("spot") is not None else None
+        if spot is not None and not math.isfinite(spot):
+            raise RuntimeError("Broker quote spot invalid")
+        # A quote is bound to this adapter/session and expires by monotonic clock.
+        now = time.monotonic()
+        self._issued_quotes = {key: value for key, value in self._issued_quotes.items() if value[1] > now}
+        if len(self._issued_quotes) >= 1000 or len(self._used_quotes) >= 10000:
+            raise RuntimeError("Quote capacity reached; reconciliation required")
+        if str(proposal_id) in self._used_quotes or str(proposal_id) in self._issued_quotes:
+            raise RuntimeError("Broker returned a duplicate proposal identifier")
+        issued = DerivProposal(id=str(proposal_id), ask_price=ask, payout=payout, spot=spot, proposal_raw=dict(proposal))
+        self._issued_quotes[issued.id] = (issued, now + self._quote_ttl, session, symbol, contract_type.upper(), currency)
+        return issued
 
     async def buy(self, proposal: DerivProposal, max_price: Optional[float] = None, timeout: float = 8.0) -> DerivTrade:
         if self.read_only:
             raise PermissionError("Broker execution is not certified")
-        await self._ensure_handlers()
+        if self._reconciliation_required:
+            raise PermissionError("Previous submission requires reconciliation")
+        if not self.connection.authorized:
+            raise PermissionError("Deriv session is not authorized")
+        quote = self._issued_quotes.get(proposal.id)
+        if quote is None or quote[0] is not proposal or proposal.id in self._used_quotes:
+            raise PermissionError("Quote was not issued by this session or was already used")
+        _, expires, session, symbol, contract_type, currency = quote
+        if time.monotonic() >= expires or session != self._session_identity():
+            self._issued_quotes.pop(proposal.id, None)
+            raise PermissionError("Quote expired or broker session changed")
         price = float(max_price if max_price is not None else proposal.ask_price)
-        if price <= 0:
-            raise ValueError('Buy price must be positive')
-        if price > proposal.ask_price + 1e-12:
-            raise ValueError('Buy price exceeds quoted proposal price')
-        response = await self.connection.request(
-            {"buy": proposal.id, "price": price},
-            timeout=timeout,
-        )
+        if not math.isfinite(price) or price <= 0 or price > proposal.ask_price + 1e-12:
+            raise ValueError("Invalid buy price")
+        # Consume before the first await. A timeout/cancellation/invalid ack may
+        # represent a successful purchase; block all further purchases on this
+        # adapter, not merely retries of the same proposal.
+        self._used_quotes.add(proposal.id)
+        self._issued_quotes.pop(proposal.id, None)
+        self._reconciliation_required = True
+        await self._ensure_handlers()
+        response = await self.connection.request({"buy": proposal.id, "price": price}, timeout=timeout)
+        if session != self._session_identity():
+            raise RuntimeError("Broker session changed during submission; reconcile")
         if response.get("error"):
-            raise RuntimeError(response["error"].get("message", "Buy failed"))
+            # Explicit correlated broker rejection; never retry the consumed quote.
+            self._reconciliation_required = False
+            raise RuntimeError("Broker rejected purchase")
         buy = response.get("buy") or {}
         cid = buy.get("contract_id")
-        if cid is None:
-            raise RuntimeError("Deriv buy response contained no contract id")
+        if cid is None or str(cid) in self._open_contracts:
+            raise RuntimeError("Broker acknowledgement requires reconciliation")
+        for key, expected in (("underlying_symbol",symbol),("contract_type",contract_type),("currency",currency)):
+            if buy.get(key) is not None and str(buy[key]) != expected:
+                raise RuntimeError("Broker acknowledgement context mismatch; reconcile")
+        # Only broker-confirmed monetary values are accepted. Missing settlement
+        # data is not inferred from the prior quote.
+        accepted_price = float(buy.get("buy_price", float("nan")))
+        accepted_payout = float(buy.get("payout", float("nan")))
+        if not all(math.isfinite(v) and v > 0 for v in (accepted_price,accepted_payout)) or accepted_price > price + 1e-9:
+            raise RuntimeError("Invalid broker acknowledgement; reconcile")
+        entry_spot = float(buy["spot"]) if buy.get("spot") is not None else None
+        if entry_spot is not None and not math.isfinite(entry_spot):
+            raise RuntimeError("Invalid broker entry spot; reconcile")
         trade = DerivTrade(
-            contract_id=str(cid),
-            proposal_id=proposal.id,
-            symbol=str(buy.get("underlying_symbol") or proposal.proposal_raw.get("underlying_symbol") or ""),
-            contract_type=str(buy.get("contract_type") or proposal.proposal_raw.get("contract_type") or ""),
-            amount=price,
-            buy_price=float(buy.get("buy_price", price) or price),
-            payout=float(buy.get("payout", proposal.payout) or proposal.payout),
-            entry_spot=float(buy["spot"]) if buy.get("spot") is not None else proposal.spot,
-            opened_at=time.time(),
-            raw=buy,
+            contract_id=str(cid), proposal_id=proposal.id, symbol=symbol,
+            contract_type=contract_type, amount=price, buy_price=accepted_price,
+            payout=accepted_payout, entry_spot=entry_spot, opened_at=time.time(), raw=buy,
         )
         self._open_contracts[trade.contract_id] = trade
+        self._contract_accounts[trade.contract_id] = getattr(self.connection, "account_id", None)
+        self._reconciliation_required = False
         return trade
 
     async def watch_contract(self, contract_id: str, timeout: Optional[float] = None) -> Dict[str, Any]:
-        await self._ensure_handlers()
         cid = str(contract_id)
-        response = await self.connection.request(
-            {"proposal_open_contract": 1, "contract_id": int(cid) if cid.isdigit() else cid, "subscribe": 1},
-            timeout=8.0,
-        )
-        if response.get("error"):
-            raise RuntimeError(response["error"].get("message", "Contract subscription failed"))
-        contract = response.get("proposal_open_contract") or {}
-        self._contract_latest[cid] = contract
-        if self._is_terminal(contract):
-            self._open_contracts.pop(cid, None)
-            self._contract_waiters.pop(cid, None)
-            return contract
-        event = self._contract_waiters.setdefault(cid, asyncio.Event())
+        if cid not in self._open_contracts or self._contract_accounts.get(cid) != getattr(self.connection, "account_id", None):
+            raise PermissionError("Contract is not owned by this broker account")
+        await self._ensure_handlers()
         try:
-            if timeout is None:
-                await event.wait()
-            else:
-                await asyncio.wait_for(event.wait(), timeout=timeout)
-            return self._contract_latest.get(cid, contract)
+            # Register before subscribing so a terminal push arriving first is
+            # not overwritten by the initial, older open-state response.
+            event = self._contract_waiters.setdefault(cid, asyncio.Event())
+            response = await self.connection.request(
+                {"proposal_open_contract": 1, "contract_id": int(cid) if cid.isdigit() else cid, "subscribe": 1},
+                timeout=8.0,
+            )
+            if response.get("error"):
+                raise RuntimeError("Broker rejected contract subscription")
+            contract = response.get("proposal_open_contract") or {}
+            if str(contract.get("contract_id")) != cid:
+                raise RuntimeError("Contract response does not match requested contract")
+            if not self._is_terminal(self._contract_latest.get(cid, {})):
+                self._contract_latest[cid] = contract
+            contract = self._contract_latest[cid]
+            if not self._is_terminal(contract):
+                if timeout is None:
+                    await event.wait()
+                else:
+                    await asyncio.wait_for(event.wait(), timeout=timeout)
+                contract = self._contract_latest.get(cid, {})
+            if self._contract_accounts.get(cid) != getattr(self.connection, "account_id", None):
+                raise RuntimeError("Broker account changed while monitoring")
+            if str(contract.get("contract_id")) != cid or not self._is_terminal(contract):
+                raise RuntimeError("Contract is not broker-confirmed settled")
+            if not math.isfinite(float(contract.get("profit", float("nan")))):
+                raise RuntimeError("Contract settlement amount unavailable")
+            self._open_contracts.pop(cid, None)
+            self._contract_accounts.pop(cid, None)
+            self._contract_latest.pop(cid, None)
+            self._sell_pending.discard(cid)
+            return contract
+        except BaseException:
+            self._reconciliation_required = True
+            raise
         finally:
             self._contract_waiters.pop(cid, None)
-            self._open_contracts.pop(cid, None)
 
     async def sell(self, contract_id: str, price: float = 0.0, timeout: float = 8.0) -> Dict[str, Any]:
-        response = await self.connection.request(
-            {"sell": str(contract_id), "price": price},
-            timeout=timeout,
-        )
+        if self.read_only:
+            raise PermissionError("Broker execution is not certified")
+        cid = str(contract_id)
+        if (not self.connection.authorized or cid not in self._open_contracts
+            or self._contract_accounts.get(cid) != getattr(self.connection, "account_id", None)):
+            raise PermissionError("Contract is not owned by this broker account")
+        if cid in self._sell_pending:
+            raise PermissionError("Sale outcome requires reconciliation")
+        if not math.isfinite(price) or price < 0:
+            raise ValueError("Invalid sell price")
+        self._sell_pending.add(cid)
+        try:
+            response = await self.connection.request({"sell": cid, "price": price}, timeout=timeout)
+        except BaseException:
+            self._reconciliation_required = True
+            raise
         if response.get("error"):
-            raise RuntimeError(response["error"].get("message", "Sell failed"))
-        return response.get("sell") or {}
+            self._sell_pending.discard(cid)
+            raise RuntimeError("Broker rejected sale")
+        if not response.get("sell"):
+            self._reconciliation_required = True
+            raise RuntimeError("Sale acknowledgement requires reconciliation")
+        # Do not clear exposure on a sale acknowledgement; wait for settlement.
+        return response["sell"]
 
     def get_open_contracts(self) -> Dict[str, DerivTrade]:
         return dict(self._open_contracts)

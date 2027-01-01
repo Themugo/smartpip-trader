@@ -1,8 +1,12 @@
 # SmartPip Trader — Canonical Runtime
 
-## Live trading authority
+## RC4 candidate boundary
 
-The only supported live execution flow is:
+The Phase 12 candidate deliberately starts the legacy shared runtime read-only. Customer execution is disabled; a verified, expiring Deriv account snapshot is not a trading session. The existing account-context service persists verified ownership, selection revision, risk preferences and emergency-stop state using the account-context migration/RPC. No broker credential is persisted. The process-local canonical adapter guards are not a durable ledger, order reconciliation service or customer execution worker. See [Phase 12 evidence](phase12/RELEASE-CANDIDATE.md) for the outstanding release gates.
+
+## Target live trading authority
+
+The only permitted live execution architecture (not enabled for this candidate) is:
 
 `Deriv ticks -> AnalysisManager -> ResearchOrchestrator/IntelligenceOrchestrator -> TradeApprover -> DerivExecutionAdapter -> proposal -> buy -> proposal_open_contract -> outcome -> learning/persistence`
 
@@ -23,7 +27,7 @@ Do not route new live-order functionality through these modules.
 
 ## Safety invariants
 
-1. Live trading is disabled unless `LIVE_TRADING_ENABLED=true`.
+1. RC4 customer execution remains locked even if a deployment sets `LIVE_TRADING_ENABLED=true`; a later certified account-scoped service must enforce this flag as one prerequisite, not sufficient authorization.
 2. A current tick is required; stale AI decisions are rejected.
 3. The AI must nominate an executable Deriv contract family.
 4. A fresh Deriv proposal is required before every order.

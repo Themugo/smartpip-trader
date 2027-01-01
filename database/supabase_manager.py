@@ -3,6 +3,7 @@ import logging
 from typing import List, Dict, Any, Optional
 from datetime import datetime
 import requests
+import httpx
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,32 @@ class SupabaseManager:
         except Exception as e:
             logger.error(f"Supabase request failed: {e}")
             return None
+
+    async def account_context(self, action: str, user_id: str, **arguments) -> dict:
+        """Call only the service-owned, transactional account context RPC.
+
+        No fallback to legacy data or fabricated success. Caller must pass the
+        identity verified by RuntimeAccessMiddleware, never a payload identity.
+        """
+        if action not in {"get", "begin", "complete", "select", "disconnect", "risk", "emergency_stop", "reset_stop"}:
+            raise ValueError("Unsupported account context action")
+        if not self.url.startswith("https://") or not self.key:
+            raise RuntimeError("Account context storage is not configured")
+        body = {"p_action": action, "p_user_id": user_id, **arguments}
+        try:
+            async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+                response = await client.post(
+                    f"{self.url.rstrip('/')}/rest/v1/rpc/smartpip_account_context",
+                    headers=self.headers, json=body,
+                )
+            response.raise_for_status()
+            result = response.json()
+            if not isinstance(result, dict):
+                raise ValueError("Unexpected account context result")
+            return result
+        except (httpx.HTTPError, ValueError, TypeError):
+            # Never log service-role credentials, response bodies or user data.
+            raise RuntimeError("Account context storage unavailable") from None
 
     def save_trade(self, trade: Dict[str, Any]) -> bool:
         payload = {

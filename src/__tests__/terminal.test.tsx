@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { EndUserShell } from '../components/EndUserShell';
+import { RiskControls } from '../components/EndUserDashboard';
 import { feedState, observedCandles } from '../lib/marketPresentation';
 import type { TickData } from '../hooks/useDerivTicks';
 
@@ -27,5 +28,22 @@ describe('terminal',()=>{
     fireEvent.click(screen.getByRole('button',{name:`Switch to ${target} mode`}));
     expect(document.documentElement.dataset.theme).toBe(target);
     expect(screen.getByText('No broker session')).toBeTruthy();
+  });
+});
+
+describe('account risk controls',()=>{
+  it('requires explicit account preferences and submits only entered values',()=>{
+    const save=vi.fn();
+    render(<RiskControls account={{account_id:'demo-test',account_type:'demo',currency:'USD',balance:1000,status:'active'}} risk={null} busy={false} onSave={save}/>);
+    const button=screen.getByRole('button',{name:'Save account risk preferences'}) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText('Maximum stake (USD)'),{target:{value:'1'}});
+    fireEvent.change(screen.getByLabelText('Maximum daily loss (USD)'),{target:{value:'10'}});
+    fireEvent.change(screen.getByLabelText('Concurrent contracts'),{target:{value:'2'}});
+    fireEvent.change(screen.getByLabelText('Trades per hour'),{target:{value:'4'}});
+    fireEvent.change(screen.getByLabelText('Cooldown (seconds)'),{target:{value:'30'}});
+    expect(button.disabled).toBe(false);
+    fireEvent.click(button);
+    expect(save).toHaveBeenCalledWith({max_stake:1,daily_loss_limit:10,max_open_contracts:2,max_trades_per_hour:4,cooldown_seconds:30});
   });
 });

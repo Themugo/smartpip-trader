@@ -215,21 +215,39 @@ export interface VerifiedAccount {
   status: 'active' | 'inactive';
 }
 
+export interface RiskPreferences {
+  max_stake: number;
+  daily_loss_limit: number;
+  max_open_contracts: number;
+  max_trades_per_hour: number;
+  cooldown_seconds: number;
+}
+
 export interface AccountContext {
   mode: 'public_preview' | 'account_preview';
+  revision: number;
   accounts: VerifiedAccount[];
   selected_account_id: string | null;
   verified_at: string | null;
   expires_at: string | null;
   broker_session_connected: false;
   execution_allowed: false;
-  automation_state: 'STOPPED';
+  automation_state: 'STOPPED' | 'EMERGENCY_STOPPED';
+  risk: RiskPreferences | null;
+  emergency_stopped_at: string | null;
   reason: string;
 }
 
-function accountContextRequest(path = '', body?: Record<string, unknown>): Promise<ApiResponse<AccountContext>> {
-  if (!API_BASE && import.meta.env.PROD) return Promise.resolve({ data: null, error: 'Trading backend is not configured.', status: 503 });
-  return apiFetch<AccountContext>(`${API_BASE}/api/account-context${path}`, body ? { method: 'POST', body: JSON.stringify(body), cache: 'no-store' } : { cache: 'no-store' }, { retries: 0 });
+async function accountContextRequest(path = '', body?: Record<string, unknown>): Promise<ApiResponse<AccountContext>> {
+  if (!API_BASE && import.meta.env.PROD) return { data: null, error: 'Trading backend is not configured.', status: 503 };
+  const result = await apiFetch<AccountContext>(`${API_BASE}/api/account-context${path}`, body ? { method: 'POST', body: JSON.stringify(body), cache: 'no-store' } : { cache: 'no-store' }, { retries: 0 });
+  const context = result.data;
+  if (context && (!Number.isSafeInteger(context.revision) || context.revision < 0 ||
+      !Array.isArray(context.accounts) || context.broker_session_connected !== false || context.execution_allowed !== false ||
+      !['STOPPED','EMERGENCY_STOPPED'].includes(context.automation_state))) {
+    return { data: null, error: 'Account service returned an uncertified context.', status: 502 };
+  }
+  return result;
 }
 
 export const api = {
@@ -238,6 +256,9 @@ export const api = {
     discover: (token: string) => accountContextRequest('/discover', { token }),
     select: (accountId: string) => accountContextRequest('/select', { account_id: accountId }),
     disconnect: () => accountContextRequest('/disconnect', {}),
+    saveRisk: (accountId: string, risk: RiskPreferences) => accountContextRequest('/risk', { account_id: accountId, risk }),
+    emergencyStop: (accountId: string) => accountContextRequest('/emergency-stop', { account_id: accountId }),
+    resetStop: (accountId: string) => accountContextRequest('/reset-stop', { account_id: accountId }),
   },
 
   // Canonical backend trade operation. The browser never opens a Deriv

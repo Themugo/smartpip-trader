@@ -66,8 +66,38 @@ jobs:
       - run: python -m pytest tests/ -q --tb=short
       - run: bandit -r . -x ./tests,./node_modules,./.git -ll -ii
 
+  database:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: smartpip_rc4_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: isolated-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d smartpip_rc4_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: '5432'
+      PGDATABASE: smartpip_rc4_test
+      PGUSER: postgres
+      PGPASSWORD: isolated-ci-only
+    steps:
+      - uses: actions/checkout@v4
+      - name: Certify migrations and role isolation on disposable PostgreSQL
+        run: |
+          psql -v ON_ERROR_STOP=1 -f qa/rc4-db-bootstrap.sql
+          for migration in supabase/migrations/*.sql; do
+            psql -v ON_ERROR_STOP=1 -f "$migration"
+          done
+          psql -v ON_ERROR_STOP=1 -f qa/rc4-db-assertions.sql
+
   build:
-    needs: [frontend, backend]
+    needs: [frontend, backend, database]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -100,7 +130,7 @@ jobs:
           cache-to: type=gha,mode=max
 
   release-evidence:
-    needs: [frontend, backend, build]
+    needs: [frontend, backend, database, build]
     runs-on: ubuntu-latest
     steps:
       - name: Record verified build scope (not a deployment)

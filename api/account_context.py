@@ -2,21 +2,19 @@
 
 Discovery uses GET /trading/v1/options/accounts. No broker credentials are
 retained, no execute permissions granted, no customer trading socket opened.
-Snapshots expire; a restart intentionally requires reverification.
+Verified snapshots and selections are durable, scoped and expiring. No live broker session is established.
 """
-import asyncio
 import math
 import os
-import time
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Literal
+from uuid import UUID
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, ValidationError
+from database.supabase_manager import SupabaseManager
 
-TTL = 300
-MAX_SNAPSHOTS = 1000
 
 
 class DiscoveryRequest(BaseModel):
@@ -27,11 +25,23 @@ class SelectRequest(BaseModel):
     account_id: str = Field(min_length=1, max_length=100)
 
 
+class RiskPreferences(BaseModel):
+    max_stake: float = Field(gt=0, le=1000000, allow_inf_nan=False)
+    daily_loss_limit: float = Field(ge=0, le=1000000, allow_inf_nan=False)
+    max_open_contracts: int = Field(ge=1, le=20, strict=True)
+    max_trades_per_hour: int = Field(ge=1, le=100, strict=True)
+    cooldown_seconds: int = Field(ge=0, le=86400, strict=True)
+
+
+class RiskRequest(SelectRequest):
+    risk: RiskPreferences
+
+
 class Account(BaseModel):
-    account_id: str
+    account_id: str = Field(min_length=1, max_length=100)
     account_type: Literal["demo", "real"]
-    currency: str
-    balance: float
+    currency: str = Field(pattern=r"^[A-Z0-9]{2,12}$")
+    balance: float = Field(allow_inf_nan=False, ge=-1e15, le=1e15)
     status: Literal["active", "inactive"]
 
 
@@ -53,7 +63,7 @@ async def discover_accounts(token: str):
         if not isinstance(rows, list) or len(rows) > 100:
             raise ValueError("Invalid accounts")
         accounts = [Account.model_validate(row) for row in rows]
-        if any(not math.isfinite(account.balance) or not account.account_id for account in accounts):
+        if len({account.account_id for account in accounts}) != len(accounts) or any(not math.isfinite(account.balance) for account in accounts):
             raise ValueError("Invalid account")
         return accounts
     except HTTPException:
@@ -62,9 +72,20 @@ async def discover_accounts(token: str):
         raise HTTPException(502, "Unable to verify accounts with Deriv") from None
 
 
-def setup_account_routes(app: FastAPI):
-    snapshots: dict = {}
-    lock = asyncio.Lock()
+class StoredContext(BaseModel):
+    accounts: list[Account]
+    selected_account_id: str | None
+    verified_at: datetime | None
+    expires_at: datetime | None
+    revision: int = Field(ge=0)
+    risk: RiskPreferences | None = None
+    emergency_stopped_at: datetime | None = None
+
+
+def setup_account_routes(app: FastAPI, storage: SupabaseManager | None = None):
+    # Dependency injection is for isolated tests. Production always goes through
+    # the existing Supabase adapter; no process-local or mock fallback.
+    store = storage if storage is not None else SupabaseManager()
 
     def principal(request: Request):
         user = getattr(request.state, "smartpip_user_id", None)
@@ -72,58 +93,78 @@ def setup_account_routes(app: FastAPI):
             raise HTTPException(401, "Authentication required")
         return user
 
-    def context(uid):
-        now = time.time()
-        snapshot = snapshots.get(uid)
-        if snapshot and snapshot["expires"] <= now:
-            snapshots.pop(uid, None)
-            snapshot = None
+    async def operation(action, uid, **kwargs):
+        try:
+            result = await store.account_context(action, uid, **kwargs)
+        except (RuntimeError, ValueError, TypeError):
+            raise HTTPException(503, "Account storage unavailable") from None
+        code = result.get("error_code")
+        if code == "account_not_verified":
+            raise HTTPException(403, "Account is not currently verified for this user")
+        if code in ("account_already_claimed", "stale_verification", "account_identity_changed"):
+            # No other user's identity or account information is revealed.
+            raise HTTPException(409, "Account verification conflict; disconnect and verify again")
+        if code:
+            raise HTTPException(502, "Account verification could not be stored")
+        return result
+
+    def context(result):
+        try:
+            snapshot = StoredContext.model_validate(result)
+            if snapshot.selected_account_id is not None and not any(
+                a.account_id == snapshot.selected_account_id and a.status == "active"
+                for a in snapshot.accounts
+            ):
+                raise ValueError("Invalid selected account")
+            if snapshot.accounts and (snapshot.verified_at is None or snapshot.expires_at is None):
+                raise ValueError("Invalid verification window")
+        except (ValidationError, ValueError):
+            raise HTTPException(502, "Invalid account storage response") from None
         return {
-            "mode": "account_preview" if snapshot else "public_preview",
-            "accounts": [a.model_dump() for a in snapshot["accounts"]] if snapshot else [],
-            "selected_account_id": snapshot["selected"] if snapshot else None,
-            "verified_at": snapshot["verified_at"] if snapshot else None,
-            "expires_at": datetime.fromtimestamp(snapshot["expires"], timezone.utc).isoformat() if snapshot else None,
+            **snapshot.model_dump(mode="json"),
+            "mode": "account_preview" if snapshot.accounts else "public_preview",
             "broker_session_connected": False,
             "execution_allowed": False,
-            "automation_state": "STOPPED",
+            "automation_state": "EMERGENCY_STOPPED" if snapshot.emergency_stopped_at else "STOPPED",
             "reason": "Broker execution not certified; verified account balances are snapshots, not live trading sessions.",
         }
 
     @app.get("/api/account-context")
     async def current(request: Request):
-        async with lock:
-            return context(principal(request))
+        return context(await operation("get", principal(request)))
 
     @app.post("/api/account-context/discover")
     async def discover(payload: DiscoveryRequest, request: Request):
         uid = principal(request)
-        # Authenticate against the broker; no account IDs or balances from the client.
+        # Transactionally invalidate prior verification before the broker call.
+        # A later disconnect/verification supersedes this generation even across
+        # process restarts. The broker token is never sent to storage.
+        state = await operation("begin", uid)
+        try:
+            generation = str(UUID(state["generation"]))
+        except (KeyError, ValueError, TypeError):
+            raise HTTPException(502, "Invalid verification generation") from None
         accounts = await discover_accounts(payload.token.get_secret_value())
-        async with lock:
-            now = time.time()
-            for key in list(snapshots):
-                if snapshots[key]["expires"] <= now:
-                    del snapshots[key]
-            if uid not in snapshots and len(snapshots) >= MAX_SNAPSHOTS:
-                raise HTTPException(503, "Account verification capacity reached")
-            snapshots[uid] = {"accounts": accounts, "selected": None, "expires": now + TTL,
-                              "verified_at": datetime.fromtimestamp(now, timezone.utc).isoformat()}
-            return context(uid)
+        return context(await operation("complete", uid, p_generation=generation,
+                                       p_accounts=[a.model_dump(mode="json") for a in accounts]))
 
     @app.post("/api/account-context/select")
     async def select(payload: SelectRequest, request: Request):
-        uid = principal(request)
-        async with lock:
-            available = context(uid)
-            if not any(a["account_id"] == payload.account_id and a["status"] == "active" for a in available["accounts"]):
-                raise HTTPException(403, "Account is not currently verified for this user")
-            snapshots[uid]["selected"] = payload.account_id
-            return context(uid)
+        return context(await operation("select", principal(request), p_account_id=payload.account_id))
 
     @app.post("/api/account-context/disconnect")
     async def disconnect(request: Request):
-        async with lock:
-            uid = principal(request)
-            snapshots.pop(uid, None)
-            return context(uid)
+        return context(await operation("disconnect", principal(request)))
+
+    @app.post("/api/account-context/risk")
+    async def risk(payload: RiskRequest, request: Request):
+        return context(await operation("risk", principal(request), p_account_id=payload.account_id,
+                                       p_risk=payload.risk.model_dump(mode="json")))
+
+    @app.post("/api/account-context/emergency-stop")
+    async def emergency_stop(payload: SelectRequest, request: Request):
+        return context(await operation("emergency_stop", principal(request), p_account_id=payload.account_id))
+
+    @app.post("/api/account-context/reset-stop")
+    async def reset_stop(payload: SelectRequest, request: Request):
+        return context(await operation("reset_stop", principal(request), p_account_id=payload.account_id))

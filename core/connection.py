@@ -5,6 +5,7 @@ import os
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional, Awaitable
+from urllib.parse import quote, urlsplit
 
 try:
     import websockets
@@ -31,7 +32,7 @@ class DerivConnection:
         self.app_id = os.getenv("DERIV_APP_ID", "1089")
         self.account_id = os.getenv("DERIV_ACCOUNT_ID", "")
         self.api_base_url = os.getenv("DERIV_API_URL", "https://api.derivws.com").rstrip("/")
-        self.demo_only = os.getenv("DERIV_DEMO_ONLY", "false").lower() in {"1", "true", "yes", "on"}
+        self.demo_only = os.getenv("DERIV_DEMO_ONLY", "true").lower() in {"1", "true", "yes", "on"}
         self.legacy_ws_url = os.getenv("DERIV_WS_URL", "")
         self.max_retries = max_retries
         self.initial_backoff = initial_backoff
@@ -45,6 +46,7 @@ class DerivConnection:
         self._subscription_handlers: Dict[str, list[Callable[[dict], Awaitable[Any] | Any]]] = {}
         self._receiver_task: Optional[asyncio.Task] = None
         self._stopping = False
+        self.session_generation = 0
 
     def set_reconnect_callback(self, callback: Callable):
         self.on_reconnect = callback
@@ -75,20 +77,26 @@ class DerivConnection:
         except ImportError as exc:  # pragma: no cover
             raise RuntimeError("httpx is required for Deriv OTP authentication") from exc
 
-        url = f"{self.api_base_url}/trading/v1/options/accounts/{self.account_id}/otp"
+        if self.api_base_url != "https://api.derivws.com":
+            raise PermissionError("Deriv API origin is not authorized")
+        url = f"{self.api_base_url}/trading/v1/options/accounts/{quote(self.account_id, safe='')}/otp"
         headers = {
             "Authorization": f"Bearer {self.api_token}",
             "Deriv-App-ID": self.app_id,
         }
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
             response = await client.post(url, headers=headers)
             response.raise_for_status()
             body = response.json()
         ws_url = ((body.get("data") or {}).get("url") or "").strip()
         if not ws_url:
             raise RuntimeError("Deriv OTP response did not contain an authenticated WebSocket URL")
-        if self.demo_only and "/real" in ws_url:
-            raise PermissionError("DERIV_DEMO_ONLY is enabled but Deriv returned a real-account WebSocket URL")
+        parsed = urlsplit(ws_url)
+        if (parsed.scheme != "wss" or parsed.netloc != "api.derivws.com" or
+            parsed.path not in {"/trading/v1/options/ws/demo", "/trading/v1/options/ws/real"} or not parsed.query):
+            raise PermissionError("Unrecognized broker WebSocket origin")
+        if self.demo_only and parsed.path != "/trading/v1/options/ws/demo":
+            raise PermissionError("Demo-only session cannot use this broker URL")
         return ws_url
 
     async def connect(self) -> bool:
@@ -107,6 +115,10 @@ class DerivConnection:
                     if self.account_id:
                         self.ws_url = await self._get_authenticated_ws_url()
                     elif self.legacy_ws_url:
+                        legacy = urlsplit(self.legacy_ws_url)
+                        if (legacy.scheme != "wss" or legacy.netloc not in {"ws.binaryws.com", "ws.derivws.com", "ws.deriv.com"}
+                            or legacy.path != "/websockets/v3" or self.demo_only):
+                            raise PermissionError("Unverified legacy broker session is unavailable")
                         self.ws_url = self.legacy_ws_url
                         logger.warning("Using legacy Deriv WebSocket authentication; migrate to DERIV_ACCOUNT_ID + OTP authentication")
                     else:
@@ -117,6 +129,7 @@ class DerivConnection:
                         timeout=10.0,
                     )
                     self.connected = True
+                    self.session_generation += 1
                     self.authorized = bool(self.account_id)
                     self._receiver_task = asyncio.create_task(
                         self._receiver_loop(),
@@ -156,13 +169,30 @@ class DerivConnection:
         return await self.connect()
 
     def _check_read_only(self, payload: dict):
-        allowed = {"authorize", "balance", "ticks", "ticks_history", "active_symbols",
-                   "contracts_for", "portfolio", "profit_table", "statement", "transaction",
-                   "proposal", "proposal_open_contract", "forget", "forget_all", "ping",
-                   "time", "trading_times", "subscribe", "req_id", "passthrough"}
-        # For read-only shared runtime, permit exactly one supported operation.
-        commands = set(payload) - {"subscribe", "req_id", "passthrough"}
-        if self.read_only and (not commands or not commands.issubset(allowed)):
+        if not self.read_only:
+            return
+        # One documented read-only command, with operation-specific arguments.
+        # The previous set test incorrectly blocked legitimate proposal/market
+        # arguments, while allowing multiple read commands in a single request.
+        operations = {
+            "authorize": set(), "balance": set(), "ticks": set(),
+            "ticks_history": {"count","start","end","style","granularity","adjust_start_time"},
+            "active_symbols": {"product_type","landing_company","landing_company_short","contract_type"},
+            "contracts_for": {"currency","product_type","landing_company_short"},
+            "portfolio": set(), "profit_table": {"limit","offset","date_from","date_to","sort","description"},
+            "statement": {"limit","offset","date_from","date_to","action_type","description"},
+            "transaction": set(),
+            "proposal": {"amount","basis","contract_type","currency","duration","duration_unit",
+                         "underlying_symbol","barrier","prediction","barrier2","date_expiry","date_start","product_type"},
+            "proposal_open_contract": {"contract_id"},
+            "forget": set(), "forget_all": set(), "ping": set(), "time": set(),
+            "trading_times": set(),
+        }
+        commands = set(payload) & operations.keys()
+        if len(commands) != 1:
+            raise PermissionError("Shared broker runtime is read-only")
+        command = next(iter(commands))
+        if set(payload) - ({command, "subscribe", "req_id", "passthrough"} | operations[command]):
             raise PermissionError("Shared broker runtime is read-only")
 
     async def request(self, payload: Dict[str, Any], timeout: float = 10.0) -> Dict[str, Any]:
@@ -191,7 +221,7 @@ class DerivConnection:
                 await self.websocket.send(json.dumps(message))
             return True
         except Exception as exc:
-            logger.error("Deriv send failed: %s", exc)
+            logger.error("Deriv send failed: %s", type(exc).__name__)
             self.connected = False
             return False
 
@@ -217,11 +247,11 @@ class DerivConnection:
                 # Errors without a matching req_id are observable but do not
                 # poison unrelated request futures.
                 if data.get("error") and req_id is None:
-                    logger.warning("Unsolicited Deriv error: %s", data["error"])
+                    logger.warning("Unsolicited Deriv error")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.error("Deriv receiver stopped: %s", exc)
+            logger.error("Deriv receiver stopped: %s", type(exc).__name__)
         finally:
             self.connected = False
             self.authorized = False

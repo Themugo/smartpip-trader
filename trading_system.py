@@ -1,3 +1,4 @@
+import math
 import asyncio
 import json
 import time
@@ -368,12 +369,14 @@ class TradingSystem:
                     logger.info("Trade blocked: AI did not return an executable contract type")
                     return None
 
-            trade_amount = float(intel.get("size") or self.settings.base_amount)
+            trade_amount = float(intel["size"] if intel.get("size") is not None else self.settings.base_amount)
             balance = float(self.account.get_balance() or 0.0)
             max_stake = balance * self.settings.max_stake_pct_equity if balance > 0 else 0.0
-            if max_stake > 0:
-                trade_amount = min(trade_amount, max_stake)
-            if trade_amount <= 0:
+            if not math.isfinite(balance) or balance <= 0 or not math.isfinite(max_stake) or max_stake <= 0:
+                logger.info("Trade blocked: verified account equity unavailable")
+                return None
+            trade_amount = min(trade_amount, max_stake)
+            if not math.isfinite(trade_amount) or trade_amount <= 0:
                 logger.info("Trade blocked: computed stake is not positive")
                 return None
 
@@ -394,8 +397,15 @@ class TradingSystem:
                 logger.warning("Trade blocked: proposal failed: %s", exc)
                 return None
 
-            raw_conf = float(intel.get("win_probability") or intel.get("probability") or (float(self.best_prediction.get("confidence", 0)) / 100.0))
-            raw_conf = max(0.0, min(1.0, raw_conf))
+            probability = intel.get("win_probability") if intel.get("win_probability") is not None else intel.get("probability")
+            try:
+                raw_conf = float(probability)
+            except (TypeError, ValueError):
+                logger.info("Trade blocked: no model probability")
+                return None
+            if not math.isfinite(raw_conf) or not 0 <= raw_conf <= 1:
+                logger.info("Trade blocked: invalid raw probability")
+                return None
             calibration = self.probability_calibrator.transform(
                 raw_conf, market=symbol, contract_type=contract_type,
                 duration=int(intel.get("duration") or 1),
@@ -484,7 +494,9 @@ class TradingSystem:
     async def _monitor_deriv_contract(self, contract_id: str):
         try:
             contract = await self.deriv_execution.watch_contract(contract_id)
-            profit = float(contract.get("profit", 0) or 0)
+            profit = float(contract["profit"])
+            if not math.isfinite(profit):
+                raise ValueError("Broker settlement amount is invalid")
             await self._on_trade_complete(contract_id, profit)
         except Exception as exc:
             logger.error("Contract monitoring failed for %s: %s", contract_id, exc)

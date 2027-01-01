@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import { Activity, ArrowDownRight, ArrowUpRight, ChevronRight, LockKeyhole, RefreshCw, Search, ShieldAlert, WifiOff } from 'lucide-react';
-import { api, type AccountContext, type VerifiedAccount } from '../lib/api';
+import { api, type AccountContext, type VerifiedAccount, type RiskPreferences } from '../lib/api';
 import type { TickData } from '../hooks/useDerivTicks';
 import type { EndUserView } from './EndUserShell';
 import type { User } from '../lib/supabase';
@@ -81,12 +81,33 @@ function Intelligence({signal,ticks,feed,error,now}:{signal:SignalSnapshot|null;
 function OrderTicket({account,onAccounts}:{account:VerifiedAccount|undefined;onAccounts:()=>void}) {
   return <Panel title="Order ticket"><div className="panel-body"><div className="no-signal"><LockKeyhole size={19}/><div><b>Execution locked</b><span>Account-specific order and settlement certification is required.</span></div></div><dl className="definition-list"><div><dt>Account</dt><dd>{account?account.account_type.toUpperCase():'Not selected'}</dd></div><div><dt>Stake</dt><dd>—</dd></div><div><dt>Broker quote</dt><dd>Unavailable</dd></div><div><dt>Potential loss</dt><dd>—</dd></div></dl><button className="primary-button full" onClick={onAccounts}>Manage Deriv accounts <ChevronRight size={15}/></button><p className="muted panel-note">No order will be submitted.</p></div></Panel>;
 }
+const riskFields: {key:keyof RiskPreferences; label:string; min:number; max:number; step:string}[] = [
+  {key:'max_stake',label:'Maximum stake',min:0.00000001,max:1000000,step:'any'},
+  {key:'daily_loss_limit',label:'Maximum daily loss',min:0,max:1000000,step:'any'},
+  {key:'max_open_contracts',label:'Concurrent contracts',min:1,max:20,step:'1'},
+  {key:'max_trades_per_hour',label:'Trades per hour',min:1,max:100,step:'1'},
+  {key:'cooldown_seconds',label:'Cooldown (seconds)',min:0,max:86400,step:'1'},
+];
+
+export function RiskControls({account,risk,busy,onSave}:{account:VerifiedAccount;risk:RiskPreferences|null;busy:boolean;onSave:(risk:RiskPreferences)=>void}) {
+  const [values,setValues]=useState<Record<string,string>>(()=>Object.fromEntries(riskFields.map(f=>[f.key,risk?String(risk[f.key]):''])));
+  const valid=riskFields.every(f=>values[f.key]?.trim()!==''&&Number.isFinite(Number(values[f.key]))&&Number(values[f.key])>=f.min&&Number(values[f.key])<=f.max&&(f.step!=='1'||Number.isInteger(Number(values[f.key]))));
+  return <Panel title="Account risk preferences" action={<span className="state-pill">{risk?'SAVED':'NOT SET'}</span>}>
+    <div className="panel-body"><p className="muted panel-note">{account.account_type.toUpperCase()} · {account.account_id} · {account.currency}. Preferences are stored for this account only; saving cannot enable execution.</p>
+      <form className="account-form" onSubmit={e=>{e.preventDefault();if(valid)onSave(Object.fromEntries(riskFields.map(f=>[f.key,Number(values[f.key])])) as unknown as RiskPreferences)}}>
+        {riskFields.map(f=><label key={f.key}>{f.label}{f.key==='max_stake'||f.key==='daily_loss_limit'?` (${account.currency})`:''}<input type="number" min={f.min} max={f.max} step={f.step} required value={values[f.key]??''} onChange={e=>setValues(v=>({...v,[f.key]:e.target.value}))}/></label>)}
+        <button type="submit" className="primary-button" disabled={!valid||busy}>Save account risk preferences</button>
+      </form>
+    </div>
+  </Panel>;
+}
+
 interface Props {
   view:EndUserView;user:User|null;ticks:TickData;feed:FeedState;now:number;account:AccountContext|null;
   onSwitchSymbol:(s:string)=>void;onReconnect:()=>void;onAccounts:()=>void;onTrade:()=>void;onSignIn:()=>void;
-  onAccountChange:(a:AccountContext|null)=>void;research:ReactNode;accountError:string|null;
+  onAccountChange:(a:AccountContext|null)=>void;onAccountBusyChange:(a:boolean)=>void;research:ReactNode;accountError:string|null;
 }
-export function EndUserDashboard({view,user,ticks,feed,now,account,onSwitchSymbol,onReconnect,onAccounts,onTrade,onSignIn,onAccountChange,research,accountError}:Props) {
+export function EndUserDashboard({view,user,ticks,feed,now,account,onSwitchSymbol,onReconnect,onAccounts,onTrade,onSignIn,onAccountChange,onAccountBusyChange,research,accountError}:Props) {
   const [signal,setSignal]=useState<SignalSnapshot|null>(null);
   const [signalError,setSignalError]=useState<string|null>(null);
   const [token,setToken]=useState('');
@@ -102,11 +123,11 @@ export function EndUserDashboard({view,user,ticks,feed,now,account,onSwitchSymbo
     return()=>{active=false;window.clearInterval(timer)};
   },[view]);
   const accountAction=useCallback(async (call:()=>ReturnType<typeof api.accountContext.get>)=>{
-    setBusy(true);setError(null);
-    try{const result=await call();if(result.data)onAccountChange(result.data);else setError(result.error||'Account verification failed.');}
-    catch{setError('Account verification unavailable.');}
-    finally{setBusy(false);}
-  },[onAccountChange]);
+    setBusy(true);setError(null);onAccountBusyChange(true);
+    try{const result=await call();if(result.data)onAccountChange(result.data);else{onAccountChange(null);setError(result.error||'Account verification failed.')}}
+    catch{onAccountChange(null);setError('Account verification unavailable.');}
+    finally{setBusy(false);onAccountBusyChange(false);}
+  },[onAccountChange,onAccountBusyChange]);
   const discover=(e:FormEvent)=>{e.preventDefault();const value=token.trim();setToken('');if(value)void accountAction(()=>api.accountContext.discover(value));};
 
   if(view==='trade') return <div className="trade-layout">
@@ -116,11 +137,26 @@ export function EndUserDashboard({view,user,ticks,feed,now,account,onSwitchSymbo
     <Panel title="Positions & orders" className="positions-panel" action={<span className="muted">{selected?selected.account_type.toUpperCase():'PREVIEW'}</span>}><div className="table-wrap"><table><thead><tr><th>Contract</th><th>Market</th><th>Stake</th><th>Status</th><th>Settlement</th></tr></thead><tbody><tr><td colSpan={5} className="empty-row">No certified broker ledger available for this workspace.</td></tr></tbody></table></div></Panel>
   </div>;
   if(view==='scanner') return <div className="workspace"><div className="workspace-title"><div><h1>Market scanner</h1><p>Public feed & instrument-matched intelligence</p></div><button className="secondary-button" onClick={onReconnect}><RefreshCw size={15}/>Reconnect feed</button></div><Panel title="Instrument watch" action={<span className="state-pill">READ ONLY</span>}><div className="search-wrap"><Search size={16}/><input aria-label="Filter scanner" placeholder="Filter instruments" value={scannerQuery} onChange={e=>setScannerQuery(e.target.value)}/></div><div className="table-wrap"><table><thead><tr><th>Instrument</th><th>Price</th><th>Market data</th><th>Qualification</th><th/></tr></thead><tbody>{markets.filter(([s,n])=>(s+' '+n).toLowerCase().includes(scannerQuery.toLowerCase())).map(([s,n])=><tr key={s}><td><b>{n}</b><small>{s}</small></td><td className="number">{s===ticks.symbol&&ticks.tickCount?ticks.price.toFixed(ticks.precision??4):'—'}</td><td>{s===ticks.symbol?feed:'Not subscribed'}</td><td className="warning-text">Not certified</td><td><button className="secondary-button" onClick={()=>{onSwitchSymbol(s);onTrade()}}>Open chart <ChevronRight size={14}/></button></td></tr>)}</tbody></table></div></Panel><Intelligence signal={signal} ticks={ticks} feed={feed} error={signalError} now={now}/></div>;
-  if(view==='automation') return <div className="workspace"><div className="workspace-title"><div><h1>Automation</h1><p>Operations and execution eligibility</p></div><span className="state-pill">{account?.automation_state||'UNAVAILABLE'}</span></div><div className="two-panel"><Panel title="Execution status"><div className="panel-body"><div className="no-signal"><LockKeyhole size={20}/><div><b>Broker automation unavailable</b><span>Customer order lifecycle and worker certification are pending.</span></div></div><dl className="definition-list"><div><dt>Selected account</dt><dd>{selected?.account_type.toUpperCase()??'None'}</dd></div><div><dt>Server state</dt><dd>{account?.automation_state??'Unavailable'}</dd></div><div><dt>Broker connection</dt><dd>Not connected</dd></div><div><dt>Order execution</dt><dd>Blocked</dd></div></dl><button className="secondary-button" onClick={onAccounts}>Manage accounts</button></div></Panel><Intelligence signal={signal} ticks={ticks} feed={feed} error={signalError} now={now}/></div></div>;
+  if(view==='automation') return <div className="workspace">
+    <div className="workspace-title"><div><h1>Automation</h1><p>Operations and execution eligibility</p></div><span className="state-pill">{account?.automation_state?.replace(/_/g,' ')||'UNAVAILABLE'}</span></div>
+    {(error||accountError)&&<p role="alert" className="warning-text">{error||accountError}</p>}
+    <div className="two-panel"><Panel title="Execution status"><div className="panel-body">
+      <div className="no-signal"><LockKeyhole size={20}/><div><b>Broker automation unavailable</b><span>Customer order lifecycle and worker certification are pending.</span></div></div>
+      <dl className="definition-list"><div><dt>Selected account</dt><dd>{selected?.account_type.toUpperCase()??'None'}</dd></div>
+        <div><dt>Server state</dt><dd>{account?.automation_state?.replace(/_/g,' ')??'Unavailable'}</dd></div>
+        <div><dt>Broker connection</dt><dd>Not connected</dd></div><div><dt>Order execution</dt><dd>Blocked</dd></div></dl>
+      {selected&&account?<div className="account-form">
+        {account.emergency_stopped_at?<><p className="negative-text">Emergency stop saved · {new Date(account.emergency_stopped_at).toLocaleString()}</p><button className="secondary-button" disabled={busy} onClick={()=>void accountAction(()=>api.accountContext.resetStop(selected.account_id))}>Clear stop latch</button></>:<button className="primary-button" disabled={busy} onClick={()=>void accountAction(()=>api.accountContext.emergencyStop(selected.account_id))}>Emergency stop</button>}
+        <p className="muted panel-note">The stop latch persists across account verification. Clearing it does not start automation or grant broker access.</p>
+      </div>:null}
+      <button className="secondary-button" onClick={onAccounts}>Manage accounts</button>
+    </div></Panel>
+    {selected&&account?<RiskControls key={`${selected.account_id}:${account.revision}`} account={selected} risk={account.risk} busy={busy} onSave={risk=>void accountAction(()=>api.accountContext.saveRisk(selected.account_id,risk))}/>:<Panel title="Account risk preferences"><div className="panel-body"><p className="muted">Verify and select a Deriv account to manage its own risk preferences.</p><button className="secondary-button" onClick={onAccounts}>Manage accounts</button></div></Panel>}
+    </div><Intelligence signal={signal} ticks={ticks} feed={feed} error={signalError} now={now}/></div>;
   if(view==='portfolio') return <div className="workspace"><div className="workspace-title"><div><h1>Portfolio</h1><p>{selected?selected.account_type.toUpperCase()+' · '+selected.currency:'No verified account selected'}</p></div><button className="secondary-button" onClick={onAccounts}>Account selection</button></div><div className="metric-strip"><div><small>Verified balance snapshot</small><b><AccountBalance account={selected}/></b></div><div><small>Realized P&amp;L</small><b>—</b></div><div><small>Open exposure</small><b>—</b></div><div><small>Drawdown</small><b>—</b></div></div><Panel title="Account performance"><div className="chart-empty"><Activity size={28}/><b>Reconciled broker history unavailable</b><span>Legacy journal and paper results will not be aggregated as real trading performance.</span></div></Panel></div>;
   if(view==='research') return <div className="workspace"><div className="workspace-title"><div><h1>Research</h1><p>Experimental analysis, evidence and historical research</p></div></div>{user?research:<Panel title="Private research"><div className="panel-body"><p>Sign in to access account-scoped research records.</p><button className="primary-button" onClick={onSignIn}>Sign in</button></div></Panel>}</div>;
   return <div className="workspace"><div className="workspace-title"><div><h1>Settings</h1><p>Broker account verification and profile</p></div></div><div className="two-panel"><Panel title="SmartPip account"><div className="panel-body"><dl className="definition-list"><div><dt>Profile</dt><dd>{user?.email??'Signed out'}</dd></div><div><dt>Environment</dt><dd>{selected?selected.account_type.toUpperCase()+' preview':'Public preview'}</dd></div><div><dt>Session</dt><dd>Read only</dd></div></dl>{!user&&<button className="primary-button" onClick={onSignIn}>Sign in to verify accounts</button>}</div></Panel><Panel title="Deriv accounts"><div className="panel-body">
-    <p className="muted">Verify ownership and balance using Deriv's account discovery endpoint. The token is not stored; snapshots expire in five minutes. No trade permissions are enabled by SmartPip.</p>
+    <p className="muted">Verify ownership and balance using Deriv's account discovery endpoint. The token is not stored. Verified account ownership is saved securely; balance snapshots expire in five minutes. No trade permissions are enabled by SmartPip.</p>
     {user&&<form onSubmit={discover} className="account-form"><label htmlFor="deriv-token">Deriv personal access token</label><input id="deriv-token" type="password" autoComplete="off" value={token} onChange={e=>setToken(e.target.value)} placeholder="Enter token for verification" required/><button type="submit" className="primary-button" disabled={busy||!token.trim()}>{busy?'Verifying…':'Verify Deriv accounts'}</button></form>}
     {(error||accountError)&&<p role="alert" className="warning-text">{error||accountError}</p>}
     {account?.accounts.map(a=><button key={a.account_id} className={`account-choice ${selected?.account_id===a.account_id?'selected':''}`} disabled={busy||a.status!=='active'} onClick={()=>void accountAction(()=>api.accountContext.select(a.account_id))}><span className={a.account_type==='real'?'mode real':'mode'}>{a.account_type.toUpperCase()}</span><span className="grow"><b>{a.account_id}</b><small>{a.status} · verified snapshot</small></span><AccountBalance account={a}/></button>)}

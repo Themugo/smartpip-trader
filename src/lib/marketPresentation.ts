@@ -26,4 +26,3 @@ export function observedCandles(ticks: Tick[], seconds: number) {
   }
   return [...candles.values()];
 }
-
