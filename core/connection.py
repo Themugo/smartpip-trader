@@ -22,7 +22,8 @@ class DerivConnection:
     delivered to registered handlers. This prevents response/tick races.
     """
 
-    def __init__(self, max_retries: int = 5, initial_backoff: float = 1.0):
+    def __init__(self, max_retries: int = 5, initial_backoff: float = 1.0, read_only: bool = False):
+        self.read_only = read_only
         self.websocket = None
         self.connected = False
         self.authorized = False
@@ -138,7 +139,7 @@ class DerivConnection:
                             await result
                     return True
                 except Exception as exc:
-                    logger.error("Deriv connection failed: %s", exc)
+                    logger.error("Deriv connection failed: %s", type(exc).__name__)
                     await self._close_socket_only()
                     if attempt < self.max_retries - 1:
                         await asyncio.sleep(self.initial_backoff * (2 ** attempt))
@@ -154,7 +155,18 @@ class DerivConnection:
                 await result
         return await self.connect()
 
+    def _check_read_only(self, payload: dict):
+        allowed = {"authorize", "balance", "ticks", "ticks_history", "active_symbols",
+                   "contracts_for", "portfolio", "profit_table", "statement", "transaction",
+                   "proposal", "proposal_open_contract", "forget", "forget_all", "ping",
+                   "time", "trading_times", "subscribe", "req_id", "passthrough"}
+        # For read-only shared runtime, permit exactly one supported operation.
+        commands = set(payload) - {"subscribe", "req_id", "passthrough"}
+        if self.read_only and (not commands or not commands.issubset(allowed)):
+            raise PermissionError("Shared broker runtime is read-only")
+
     async def request(self, payload: Dict[str, Any], timeout: float = 10.0) -> Dict[str, Any]:
+        self._check_read_only(payload)
         if not self.is_connected():
             raise ConnectionError("Deriv connection is not active")
         req_id = self._next_req_id()
@@ -171,6 +183,7 @@ class DerivConnection:
             self._pending.pop(req_id, None)
 
     async def send(self, message: dict) -> bool:
+        self._check_read_only(message)
         if not self.is_connected():
             return False
         try:

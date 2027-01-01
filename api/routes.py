@@ -51,7 +51,11 @@ def setup_routes(app: FastAPI, trading_system):
 
     @app.get("/api/health", tags=["System"], summary="Health check")
     async def health():
-        return JSONResponse({"status": "ok", "timestamp": datetime.now().isoformat(), "version": "3.0.0"})
+        return JSONResponse({"status": "ok", "timestamp": datetime.now().astimezone().isoformat(), "version": "4.0.0",
+            "scope": "process_liveness", "execution_allowed": False,
+            "market_data_fresh": bool(getattr(trading_system, "_last_tick_epoch", 0) and
+                time.time() - trading_system._last_tick_epoch <= trading_system.settings.decision_ttl_seconds),
+            "broker_account_certification": "not_certified"})
 
     # ── Trading controls ───────────────────────────────────────────────────
 
@@ -121,7 +125,12 @@ def setup_routes(app: FastAPI, trading_system):
         weights = analysis.get_analyzer_weights()
 
         return JSONResponse({
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": datetime.now().astimezone().isoformat(),
+            "symbol": trading_system.market.get_current_market(),
+            "last_tick_epoch": getattr(trading_system, "_last_tick_epoch", None),
+            "expires_at_epoch": getattr(trading_system, "_last_tick_epoch", 0) + trading_system.settings.decision_ttl_seconds,
+            "confidence_definition": "uncertified model score, not a probability of profit",
+            "execution_qualified": False,
             "consensus": best,
             "signals": signals,
             "analyzer_weights": weights,
@@ -246,7 +255,7 @@ def setup_routes(app: FastAPI, trading_system):
                 prediction=payload.prediction,
             )
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Proposal rejected: {exc}")
+            raise HTTPException(status_code=400, detail="Broker proposal rejected")
 
         # Frontend-provided prediction is informational only; probability comes
         # from the backend AI state and is never accepted from the browser.
@@ -303,7 +312,7 @@ def setup_routes(app: FastAPI, trading_system):
         try:
             trade = await trading_system.deriv_execution.buy(proposal, max_price=proposal.ask_price)
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Broker buy failed: {exc}")
+            raise HTTPException(status_code=502, detail="Broker purchase not confirmed; reconcile before retrying")
 
         contract_id = trade.contract_id
         now_iso = datetime.now().astimezone().isoformat()

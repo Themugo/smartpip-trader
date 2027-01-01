@@ -1,12 +1,14 @@
 # SmartPip Trader v4.0
 
+> **RC4 Phase 12 draft — read-only containment.** The candidate provides a public market terminal and authenticated, expiring Deriv account discovery snapshots. Broker sessions, orders, real trading and automation are not certified or enabled. Do not promote to production until the release blockers in [Phase 12 evidence](docs/phase12/RELEASE-CANDIDATE.md) are resolved. Historical feature lists and API examples below describe the existing codebase, not certified customer access. The authoritative backend and account authorization boundaries are documented in Phase 12.
+
 **AI-powered trading platform for Deriv Volatility Indices** — React frontend, FastAPI backend, Supabase edge functions, ensemble ML, and institutional-grade risk management.
 
 ## What's new in v4.0
 
 | Component | Upgrade |
 |-----------|---------|
-| **Frontend** | React 18 + TypeScript, Vite, Tailwind CSS, Recharts |
+| **Frontend** | React 18 + TypeScript, Vite, Tailwind CSS, SVG tick charts |
 | **Architecture** | Modular service-oriented design with plugin support |
 | **Intelligence Layer** | Advanced ML with regime detection, shadow mode, trade journaling |
 | **Platform** | Multi-workspace support, cloud sync, operational dashboards |
@@ -15,7 +17,7 @@
 
 ## Stack
 
-- **Frontend**: React 18, TypeScript, Vite, Tailwind CSS, Recharts, Lucide Icons
+- **Frontend**: React 18, TypeScript, Vite, Tailwind CSS, SVG charts, Lucide Icons
 - **Backend**: Python 3.11+, FastAPI, Uvicorn, WebSockets
 - **ML**: scikit-learn, XGBoost, NumPy, Pandas, SciPy
 - **Database**: Supabase (PostgreSQL), Redis

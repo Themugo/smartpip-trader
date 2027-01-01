@@ -4,14 +4,15 @@ import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.openapi.utils import get_openapi
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import RedirectResponse
 import uvicorn
 
 from fastapi.middleware.cors import CORSMiddleware
 from trading_system import TradingSystem
 from api import setup_routes
 from api.v2_routes import setup_v2_routes
+from api.account_context import setup_account_routes
+from security.runtime_access import RuntimeAccessMiddleware
 from middleware.input_sanitizer import InputSanitizer, create_sanitize_middleware
 from developer.logging_tool import setup_logging, LogCollector, LogFormat
 
@@ -26,7 +27,7 @@ from risk_sim import RiskSimulator
 from qa import QualityAssurance
 
 # Initialize the trading system
-platform = TradingSystem()
+platform = TradingSystem(read_only=True)
 
 # Initialize platform modules
 workspace_manager = WorkspaceManager()
@@ -78,6 +79,7 @@ setup_routes(app, platform)
 
 # Setup v2 API routes (modular platform)
 setup_v2_routes(app)
+setup_account_routes(app)
 
 # Setup structured logging
 log_collector = setup_logging(
@@ -86,29 +88,31 @@ log_collector = setup_logging(
     log_file=os.getenv("LOG_FILE", "logs/app.log"),
 )
 
-# Add CORS middleware
-cors_origins = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "").split(",") if origin.strip()]
-if not cors_origins:
-    cors_origins = ["http://localhost:5173"]
-cors_wildcard = cors_origins == ["*"]
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=cors_origins,
-    allow_credentials=not cors_wildcard,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# Add input sanitization middleware
+# Input validation inside the access gate; CORS outside it so cross-origin
+# authenticated callers receive safe 401/403/423 status responses.
 sanitizer = InputSanitizer(testing=os.getenv("ENVIRONMENT") == "testing")
 app.middleware("http")(create_sanitize_middleware(sanitizer))
+app.add_middleware(RuntimeAccessMiddleware)
+cors_origins = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "").split(",") if origin.strip()]
+if not cors_origins:
+    cors_origins = ["http://localhost:5173", "https://smartpip-trader.vercel.app"]
+cors_wildcard = cors_origins == ["*"]
+app.add_middleware(CORSMiddleware, allow_origins=cors_origins, allow_credentials=not cors_wildcard,
+                   allow_methods=["*"], allow_headers=["*"])
+
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+
+@app.exception_handler(RequestValidationError)
+async def safe_validation_error(request, exc):
+    return JSONResponse(status_code=422, content={"detail": "Invalid request"})
 
 # Global exception handler
 @app.exception_handler(Exception)
 async def global_exception_handler(request, exc):
     import logging
     logger = logging.getLogger(__name__)
-    logger.error(f"Unhandled exception: {exc}", exc_info=True)
+    logger.error("Unhandled application error: %s", type(exc).__name__)
     from fastapi.responses import JSONResponse
     return JSONResponse(
         status_code=500,
@@ -116,17 +120,17 @@ async def global_exception_handler(request, exc):
     )
 
 # Mount static files for web interface
-app.mount("/static", StaticFiles(directory="web"), name="static")
+
 
 # Serve the main web interface
 @app.get("/web")
 async def serve_web_interface():
-    return FileResponse("web/index.html")
+    return RedirectResponse("https://smartpip-trader.vercel.app/", status_code=307)
 
 # Redirect root to web interface
 @app.get("/")
 async def root_redirect():
-    return FileResponse("web/index.html")
+    return RedirectResponse("https://smartpip-trader.vercel.app/", status_code=307)
 
 def custom_openapi():
     """Custom OpenAPI schema with enhanced documentation"""

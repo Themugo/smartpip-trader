@@ -72,8 +72,9 @@ def required_win_probability(payout: float, stake: float) -> float:
 class DerivExecutionAdapter:
     """One canonical execution adapter for the live trading system."""
 
-    def __init__(self, connection):
+    def __init__(self, connection, read_only: bool = False):
         self.connection = connection
+        self.read_only = read_only
         self._open_contracts: Dict[str, DerivTrade] = {}
         self._contract_waiters: Dict[str, asyncio.Event] = {}
         self._contract_latest: Dict[str, Dict[str, Any]] = {}
@@ -155,6 +156,8 @@ class DerivExecutionAdapter:
         )
 
     async def buy(self, proposal: DerivProposal, max_price: Optional[float] = None, timeout: float = 8.0) -> DerivTrade:
+        if self.read_only:
+            raise PermissionError("Broker execution is not certified")
         await self._ensure_handlers()
         price = float(max_price if max_price is not None else proposal.ask_price)
         if price <= 0:

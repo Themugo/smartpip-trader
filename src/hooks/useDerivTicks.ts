@@ -11,6 +11,9 @@ export interface TickData {
   error: string | null;
   tickCount: number;
   latencyMs: number;
+  tickTimestamps?: number[];
+  lastTickAt?: number;
+  precision?: number;
 }
 
 const DERIV_WS_URL = import.meta.env.VITE_DERIV_PUBLIC_WS_URL || 'wss://api.derivws.com/trading/v1/options/ws/public';
@@ -28,13 +31,14 @@ export function useDerivTicks(symbol: string = 'R_100') {
     error: null,
     tickCount: 0,
     latencyMs: 0,
+    tickTimestamps: [],
+    lastTickAt: 0,
   });
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isManualClose = useRef(false);
   const reconnectAttempt = useRef(0);
-  const lastTickTime = useRef<number>(0);
   const pingIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const symbolRef = useRef(symbol);
   const subscriptionIdRef = useRef<string | number | null>(null);
@@ -101,18 +105,26 @@ export function useDerivTicks(symbol: string = 'R_100') {
             return;
           }
 
+          if (wsRef.current !== ws) return;
           if (data.tick) {
+            const tickSymbol = data.tick.symbol || data.tick.underlying_symbol;
+            if (tickSymbol !== symbolRef.current) {
+              if (data.subscription?.id != null) send({ forget: data.subscription.id });
+              return;
+            }
             if (data.subscription?.id != null) subscriptionIdRef.current = data.subscription.id;
             const price = parseFloat(data.tick.quote);
-            const displayQuote = String(data.tick.display_value ?? data.tick.quote);
+            const epoch = Number(data.tick.epoch) * 1000;
+            if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(epoch) || epoch <= 0) return;
+            const precision = Number.isInteger(data.tick.pip_size) && data.tick.pip_size >= 0 && data.tick.pip_size <= 12 ? data.tick.pip_size : undefined;
+            const displayQuote = String(data.tick.display_value ?? (precision !== undefined ? price.toFixed(precision) : data.tick.quote));
             const digitsOnly = displayQuote.replace(/[^0-9]/g, '');
             const lastDigit = digitsOnly ? Number(digitsOnly.slice(-1)) : 0;
-            const latency = lastTickTime.current ? now - lastTickTime.current : 0;
-            lastTickTime.current = now;
 
             setTickData((prev) => {
               const newHistory = [...prev.digitHistory, lastDigit];
               const newPriceHistory = [...prev.priceHistory, price];
+              const tickTimestamps = [...(prev.tickTimestamps ?? []), epoch].slice(-MAX_HISTORY);
               if (newHistory.length > MAX_HISTORY) newHistory.shift();
               if (newPriceHistory.length > MAX_HISTORY) newPriceHistory.shift();
               return {
@@ -121,11 +133,14 @@ export function useDerivTicks(symbol: string = 'R_100') {
                 lastDigit,
                 digitHistory: newHistory,
                 priceHistory: newPriceHistory,
+                tickTimestamps,
+                lastTickAt: epoch,
+                precision,
                 symbol: data.tick.symbol || data.tick.underlying_symbol || prev.symbol,
                 connected: true,
                 error: null,
                 tickCount: prev.tickCount + 1,
-                latencyMs: latency > 0 && latency < 5000 ? latency : prev.latencyMs,
+                latencyMs: Math.max(0, now - epoch),
               };
             });
           }
@@ -143,6 +158,7 @@ export function useDerivTicks(symbol: string = 'R_100') {
       };
 
       ws.onclose = () => {
+        if (wsRef.current !== ws) return;
         subscriptionIdRef.current = null;
         setTickData((prev) => ({ ...prev, connected: false, authorized: false }));
         if (pingIntervalRef.current) {
@@ -184,6 +200,7 @@ export function useDerivTicks(symbol: string = 'R_100') {
 
   const switchSymbol = useCallback(
     (newSymbol: string) => {
+      if (newSymbol === symbolRef.current) return;
       if (subscriptionIdRef.current != null) {
         send({ forget: subscriptionIdRef.current });
         subscriptionIdRef.current = null;
@@ -196,10 +213,12 @@ export function useDerivTicks(symbol: string = 'R_100') {
         lastDigit: 0,
         digitHistory: [],
         priceHistory: [],
+        tickTimestamps: [],
+        lastTickAt: 0,
         tickCount: 0,
         error: null,
       }));
-      window.setTimeout(() => subscribeToTicks(newSymbol), 50);
+      subscribeToTicks(newSymbol);
     },
     [send, subscribeToTicks]
   );
@@ -214,5 +233,12 @@ export function useDerivTicks(symbol: string = 'R_100') {
     };
   }, [connect, disconnect]);
 
-  return { tickData, switchSymbol, reconnect: connect, send };
+  const reconnect = useCallback(() => {
+    disconnect();
+    isManualClose.current = false;
+    setTickData(prev => ({ ...prev, connected: false, error: null }));
+    connect();
+  }, [disconnect, connect]);
+
+  return { tickData, switchSymbol, reconnect, send };
 }

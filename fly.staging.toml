@@ -11,7 +11,7 @@ swap_size_mb = 512
   dockerfile = "deploy/Dockerfile"
 
 [deploy]
-  release_command = "python -m alemic upgrade head || true"
+  # Supabase migrations require a separately reviewed release.
 
 [env]
   PORT = "8080"

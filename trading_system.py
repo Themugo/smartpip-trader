@@ -31,9 +31,10 @@ logger = logging.getLogger(__name__)
 class TradingSystem:
     """Main trading system that orchestrates all modules with performance optimizations"""
     
-    def __init__(self):
+    def __init__(self, read_only: bool = False):
+        self.read_only = read_only
         # ========== CORE MODULES ==========
-        self.connection = DerivConnection()
+        self.connection = DerivConnection(read_only=read_only)
         self.account = AccountManager()
         self.market = MarketManager()
         self.market_selector = MarketSelector()
@@ -43,7 +44,7 @@ class TradingSystem:
         
         # ========== TRADING MODULES ==========
         self.executor = TradeExecutor()
-        self.deriv_execution = DerivExecutionAdapter(self.connection)
+        self.deriv_execution = DerivExecutionAdapter(self.connection, read_only=read_only)
         self.trade_approver = TradeApprover()
         self.live_certificate_gate = LiveCertificateGate(
             os.getenv("PRODUCTION_CERTIFICATE_PATH", "intelligence_data/production_certificate.json")
@@ -228,6 +229,9 @@ class TradingSystem:
     
     def start_bot(self):
         """Start the trading bot"""
+        if self.read_only:
+            self.stop_bot()
+            return
         self.bot_status = "RUNNING"
         logger.info("Bot started")
     
@@ -305,6 +309,8 @@ class TradingSystem:
         proposals, insufficient edge, or risk violations never fall back to a
         legacy confidence-only trade.
         """
+        if self.read_only:
+            return None
         async with self._decision_lock:
             gate = self.live_certificate_gate.status(
                 live_enabled=self.settings.live_trading_enabled,

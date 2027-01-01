@@ -112,7 +112,7 @@ async function apiFetch<T = unknown>(
 ): Promise<ApiResponse<T>> {
   const {
     timeout = DEFAULT_TIMEOUT,
-    retries = DEFAULT_RETRIES,
+    retries = !options.method || options.method === "GET" ? DEFAULT_RETRIES : 0,
     retryDelay = DEFAULT_RETRY_DELAY,
   } = config;
 
@@ -207,7 +207,39 @@ const v2Fetch = <T = unknown>(
 // API Exports
 // ============================================
 
+export interface VerifiedAccount {
+  account_id: string;
+  account_type: 'demo' | 'real';
+  currency: string;
+  balance: number;
+  status: 'active' | 'inactive';
+}
+
+export interface AccountContext {
+  mode: 'public_preview' | 'account_preview';
+  accounts: VerifiedAccount[];
+  selected_account_id: string | null;
+  verified_at: string | null;
+  expires_at: string | null;
+  broker_session_connected: false;
+  execution_allowed: false;
+  automation_state: 'STOPPED';
+  reason: string;
+}
+
+function accountContextRequest(path = '', body?: Record<string, unknown>): Promise<ApiResponse<AccountContext>> {
+  if (!API_BASE && import.meta.env.PROD) return Promise.resolve({ data: null, error: 'Trading backend is not configured.', status: 503 });
+  return apiFetch<AccountContext>(`${API_BASE}/api/account-context${path}`, body ? { method: 'POST', body: JSON.stringify(body), cache: 'no-store' } : { cache: 'no-store' }, { retries: 0 });
+}
+
 export const api = {
+  accountContext: {
+    get: () => accountContextRequest(),
+    discover: (token: string) => accountContextRequest('/discover', { token }),
+    select: (accountId: string) => accountContextRequest('/select', { account_id: accountId }),
+    disconnect: () => accountContextRequest('/disconnect', {}),
+  },
+
   // Canonical backend trade operation. The browser never opens a Deriv
   // trading socket; the backend applies AI/risk gates and owns the broker session.
   executeTrade: (data: {
@@ -245,6 +277,11 @@ export const api = {
   },
   ai: {
     getSignals: () => apiFetch<{
+      symbol?: string;
+      last_tick_epoch?: number;
+      expires_at_epoch?: number;
+      execution_qualified?: boolean;
+      confidence_definition?: string;
       timestamp: string;
       consensus: Record<string, unknown> | null;
       signals: unknown[];

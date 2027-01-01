@@ -222,11 +222,15 @@ class TestAPIIntegration:
     """Integration tests for API endpoints"""
     
     @pytest.fixture
-    def client(self):
-        """Fixture to provide FastAPI test client"""
+    def client(self, monkeypatch):
+        """Exercise actual app through a verified operator test principal."""
         from fastapi.testclient import TestClient
         from main import app
-        return TestClient(app)
+        async def verify(header):
+            return ("test-operator", 200) if header == "Bearer operator-fixture" else (None, 401)
+        monkeypatch.setattr("security.runtime_access.verify_principal", verify)
+        monkeypatch.setenv("SMARTPIP_OPERATOR_USER_IDS", "test-operator")
+        return TestClient(app, headers={"Authorization": "Bearer operator-fixture"})
     
     def test_health_endpoint(self, client):
         """Test health check endpoint"""
@@ -236,9 +240,9 @@ class TestAPIIntegration:
     
     def test_root_endpoint(self, client):
         """Test root endpoint"""
-        response = client.get("/")
-        assert response.status_code == 200
-        assert "text/html" in response.headers["content-type"]
+        response = client.get("/", follow_redirects=False)
+        assert response.status_code == 307
+        assert response.headers["location"] == "https://smartpip-trader.vercel.app/"
     
     def test_api_status_endpoint(self, client):
         """Test API status endpoint"""
@@ -250,10 +254,9 @@ class TestAPIIntegration:
     
     def test_api_start_stop(self, client):
         """Test start and stop endpoints"""
-        # Start bot - may fail due to no API token configured
+        # RC4 shared runtime is read-only; even operator start is denied.
         response = client.post("/api/start", json={})
-        # Accept 200 success or 400 (missing config)
-        assert response.status_code in [200, 400]
+        assert response.status_code == 423
         
         # Stop bot
         response = client.post("/api/stop", json={})
@@ -263,8 +266,7 @@ class TestAPIIntegration:
     def test_api_reset_session(self, client):
         """Test reset session endpoint"""
         response = client.post("/api/reset", json={})
-        assert response.status_code == 200
-        assert response.json()["success"] is True
+        assert response.status_code == 423
     
     def test_api_market_ranking(self, client):
         """Test market ranking endpoint"""
@@ -282,8 +284,7 @@ class TestAPIIntegration:
         assert isinstance(data, dict)
 
         reset = client.post("/api/risk/zero-loss/reset", json={})
-        assert reset.status_code == 200
-        assert reset.json()["success"] is True
+        assert reset.status_code == 423
     
     def test_rate_limiting(self, client):
         """Test rate limiting"""
