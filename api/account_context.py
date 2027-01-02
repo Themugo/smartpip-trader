@@ -1,8 +1,9 @@
-"""Read-only Deriv account verification, scoped to the authenticated SmartPip user.
+"""Deriv account verification and optional read-only account-scoped sessions.
 
-Discovery uses GET /trading/v1/options/accounts. No broker credentials are
-retained, no execute permissions granted, no customer trading socket opened.
-Verified snapshots and selections are durable, scoped and expiring. No live broker session is established.
+Discovery uses GET /trading/v1/options/accounts. Verified snapshots and
+selections are durable, scoped and expiring. The runtime can attach an OTP-
+scoped read-only socket only in an explicitly enabled environment. No broker
+credentials are retained and no customer execution permission is granted.
 """
 import math
 import os
@@ -12,8 +13,9 @@ from uuid import UUID
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
-from pydantic import BaseModel, Field, SecretStr, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 from database.supabase_manager import SupabaseManager
+from trading.account_runtime import AccountRuntime
 
 
 
@@ -23,6 +25,12 @@ class DiscoveryRequest(BaseModel):
 
 class SelectRequest(BaseModel):
     account_id: str = Field(min_length=1, max_length=100)
+
+
+class SessionRequest(SelectRequest):
+    model_config = ConfigDict(extra="forbid")
+    revision: int = Field(ge=0, strict=True)
+    token: SecretStr = Field(min_length=1, max_length=4096)
 
 
 class RiskPreferences(BaseModel):
@@ -116,10 +124,13 @@ class LedgerSnapshot(BaseModel):
     orders: list[LedgerOrder] = Field(max_length=100)
 
 
-def setup_account_routes(app: FastAPI, storage: SupabaseManager | None = None):
+def setup_account_routes(app: FastAPI, storage: SupabaseManager | None = None, runtime: AccountRuntime | None = None):
     # Dependency injection is for isolated tests. Production always goes through
     # the existing Supabase adapter; no process-local or mock fallback.
     store = storage if storage is not None else SupabaseManager()
+
+    account_runtime = runtime if runtime is not None else AccountRuntime(store)
+    app.state.account_runtime = account_runtime
 
     def principal(request: Request):
         user = getattr(request.state, "smartpip_user_id", None)
@@ -142,7 +153,7 @@ def setup_account_routes(app: FastAPI, storage: SupabaseManager | None = None):
             raise HTTPException(502, "Account verification could not be stored")
         return result
 
-    def context(result):
+    async def context(result, uid):
         try:
             snapshot = StoredContext.model_validate(result)
             if snapshot.selected_account_id is not None and not any(
@@ -154,13 +165,14 @@ def setup_account_routes(app: FastAPI, storage: SupabaseManager | None = None):
                 raise ValueError("Invalid verification window")
         except (ValidationError, ValueError):
             raise HTTPException(502, "Invalid account storage response") from None
+        session = await account_runtime.status(uid, snapshot.model_dump(mode="json"))
         return {
             **snapshot.model_dump(mode="json"),
             "mode": "account_preview" if snapshot.accounts else "public_preview",
-            "broker_session_connected": False,
+            **session,
             "execution_allowed": False,
             "automation_state": "EMERGENCY_STOPPED" if snapshot.emergency_stopped_at else "STOPPED",
-            "reason": "Broker execution not certified; verified account balances are snapshots, not live trading sessions.",
+            "reason": "Broker execution not certified. Connected sessions are read only; account discovery balances are snapshots.",
         }
 
     @app.get("/api/account-context/orders")
@@ -184,7 +196,8 @@ def setup_account_routes(app: FastAPI, storage: SupabaseManager | None = None):
 
     @app.get("/api/account-context")
     async def current(request: Request):
-        return context(await operation("get", principal(request)))
+        uid = principal(request)
+        return await context(await operation("get", uid), uid)
 
     @app.post("/api/account-context/discover")
     async def discover(payload: DiscoveryRequest, request: Request):
@@ -193,31 +206,49 @@ def setup_account_routes(app: FastAPI, storage: SupabaseManager | None = None):
         # A later disconnect/verification supersedes this generation even across
         # process restarts. The broker token is never sent to storage.
         state = await operation("begin", uid)
+        await account_runtime.invalidate(uid)
         try:
             generation = str(UUID(state["generation"]))
         except (KeyError, ValueError, TypeError):
             raise HTTPException(502, "Invalid verification generation") from None
         accounts = await discover_accounts(payload.token.get_secret_value())
-        return context(await operation("complete", uid, p_generation=generation,
-                                       p_accounts=[a.model_dump(mode="json") for a in accounts]))
+        return await context(await operation("complete", uid, p_generation=generation,
+                                       p_accounts=[a.model_dump(mode="json") for a in accounts]), uid)
+
+    @app.post("/api/account-context/session")
+    async def session(payload: SessionRequest, request: Request):
+        uid = principal(request)
+        try:
+            result = await account_runtime.attach(uid, payload.account_id, payload.revision,
+                                                  payload.token.get_secret_value())
+            return await context(result, uid)
+        except (RuntimeError, ValueError, TypeError, TimeoutError, OSError):
+            raise HTTPException(503, "Read-only broker session could not be verified; refresh account selection") from None
+
+    async def mutate(request, action, **kwargs):
+        uid = principal(request)
+        result = await operation(action, uid, **kwargs)
+        # Persist stop/selection first. The session worker checks the same
+        # revision, including when another process changed it.
+        await account_runtime.invalidate(uid)
+        return await context(result, uid)
 
     @app.post("/api/account-context/select")
     async def select(payload: SelectRequest, request: Request):
-        return context(await operation("select", principal(request), p_account_id=payload.account_id))
+        return await mutate(request, "select", p_account_id=payload.account_id)
 
     @app.post("/api/account-context/disconnect")
     async def disconnect(request: Request):
-        return context(await operation("disconnect", principal(request)))
+        return await mutate(request, "disconnect")
 
     @app.post("/api/account-context/risk")
     async def risk(payload: RiskRequest, request: Request):
-        return context(await operation("risk", principal(request), p_account_id=payload.account_id,
-                                       p_risk=payload.risk.model_dump(mode="json")))
+        return await mutate(request, "risk", p_account_id=payload.account_id, p_risk=payload.risk.model_dump(mode="json"))
 
     @app.post("/api/account-context/emergency-stop")
     async def emergency_stop(payload: SelectRequest, request: Request):
-        return context(await operation("emergency_stop", principal(request), p_account_id=payload.account_id))
+        return await mutate(request, "emergency_stop", p_account_id=payload.account_id)
 
     @app.post("/api/account-context/reset-stop")
     async def reset_stop(payload: SelectRequest, request: Request):
-        return context(await operation("reset_stop", principal(request), p_account_id=payload.account_id))
+        return await mutate(request, "reset_stop", p_account_id=payload.account_id)

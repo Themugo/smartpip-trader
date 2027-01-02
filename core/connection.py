@@ -5,7 +5,7 @@ import os
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional, Awaitable
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlsplit, parse_qs
 
 try:
     import websockets
@@ -47,6 +47,22 @@ class DerivConnection:
         self._receiver_task: Optional[asyncio.Task] = None
         self._stopping = False
         self.session_generation = 0
+        self._account_scope = None
+
+    @classmethod
+    def for_verified_account(cls, account_id: str, environment: str, token: str):
+        """One OTP-scoped customer connection; never inherit shared credentials."""
+        if environment not in {"demo", "real"} or not account_id or not token:
+            raise ValueError("Invalid verified account scope")
+        connection = cls(max_retries=1, read_only=True)
+        connection._account_scope = environment
+        connection.account_id = account_id
+        connection.api_token = token
+        connection.api_base_url = "https://api.derivws.com"
+        connection.app_id = os.getenv("DERIV_APP_ID", "")
+        connection.legacy_ws_url = ""
+        connection.demo_only = environment == "demo"
+        return connection
 
     def set_reconnect_callback(self, callback: Callable):
         self.on_reconnect = callback
@@ -95,6 +111,12 @@ class DerivConnection:
         if (parsed.scheme != "wss" or parsed.netloc != "api.derivws.com" or
             parsed.path not in {"/trading/v1/options/ws/demo", "/trading/v1/options/ws/real"} or not parsed.query):
             raise PermissionError("Unrecognized broker WebSocket origin")
+        if self._account_scope:
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            if (parsed.path != f"/trading/v1/options/ws/{self._account_scope}"
+                or parsed.fragment or set(query) != {"otp"} or len(query["otp"]) != 1
+                or not query["otp"][0]):
+                raise PermissionError("Broker OTP scope mismatch")
         if self.demo_only and parsed.path != "/trading/v1/options/ws/demo":
             raise PermissionError("Demo-only session cannot use this broker URL")
         return ws_url
@@ -124,8 +146,15 @@ class DerivConnection:
                     else:
                         raise RuntimeError("DERIV_ACCOUNT_ID is required for current Deriv authentication")
 
+                    socket_options = {}
+                    if self._account_scope:
+                        # Preserve the OTP's confidentiality even if global debug
+                        # logging is enabled. Never log the handshake URL/body.
+                        transport_logger = logging.getLogger("smartpip.customer_broker_transport")
+                        transport_logger.setLevel(logging.CRITICAL)
+                        socket_options["logger"] = transport_logger
                     self.websocket = await asyncio.wait_for(
-                        websockets.connect(self.ws_url, ping_interval=20, ping_timeout=20),
+                        websockets.connect(self.ws_url, ping_interval=20, ping_timeout=20, close_timeout=3, **socket_options),
                         timeout=10.0,
                     )
                     self.connected = True
@@ -159,7 +188,21 @@ class DerivConnection:
             self.reconnect_attempts += 1
             return False
 
+    async def connect_verified(self) -> bool:
+        if not self._account_scope or not self.read_only or not self.app_id or not self.api_token:
+            self.api_token = None
+            return False
+        try:
+            return await self.connect()
+        finally:
+            self.api_token = None
+            self.ws_url = None
+
     async def reconnect(self) -> bool:
+        if self._account_scope:
+            # Reconnection requires fresh explicit credentials and a new verified revision.
+            await self.close()
+            return False
         self.connected = False
         self.authorized = False
         if self.on_disconnect:
@@ -243,7 +286,7 @@ class DerivConnection:
                             if asyncio.iscoroutine(result):
                                 await result
                         except Exception:
-                            logger.exception("Deriv %s handler failed", msg_type)
+                            logger.error("Deriv response handler failed")
                 # Errors without a matching req_id are observable but do not
                 # poison unrelated request futures.
                 if data.get("error") and req_id is None:

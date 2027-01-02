@@ -60,3 +60,19 @@ describe('account risk controls',()=>{
     expect(save).toHaveBeenCalledWith({max_stake:1,daily_loss_limit:10,max_open_contracts:2,max_trades_per_hour:4,cooldown_seconds:30});
   });
 });
+
+describe('broker session status',()=>{
+  it('distinguishes checked read-only balance from a discovery snapshot',()=>{
+    const checked=new Date().toISOString();
+    render(<EndUserShell user={null} view="trade" onViewChange={()=>{}} onSignOut={()=>{}} onSignIn={()=>{}} authConfigured={true} feed="waiting" account={{
+      mode:'account_preview',revision:2,accounts:[{account_id:'fixture-demo',account_type:'demo',currency:'USD',balance:100,status:'active'}],
+      selected_account_id:'fixture-demo',verified_at:checked,expires_at:new Date(Date.now()+300000).toISOString(),
+      broker_session_available:true,broker_session_connected:true,session_balance:120,session_checked_at:checked,
+      reconciliation_state:'checked',execution_allowed:false,automation_state:'STOPPED',risk:null,emergency_stopped_at:null,
+      reason:'Read only'
+    }}><div>Preview</div></EndUserShell>);
+    expect(screen.getByText('Connected · read only')).toBeTruthy();
+    expect(screen.getByText('USD 120.00')).toBeTruthy();
+    expect(screen.getByText(/Execution unavailable in this candidate/)).toBeTruthy();
+  });
+});

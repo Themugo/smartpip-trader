@@ -243,7 +243,11 @@ export interface AccountContext {
   selected_account_id: string | null;
   verified_at: string | null;
   expires_at: string | null;
-  broker_session_connected: false;
+  broker_session_available: boolean;
+  broker_session_connected: boolean;
+  session_balance: number | null;
+  session_checked_at: string | null;
+  reconciliation_state: 'waiting' | 'checked' | 'attention_required' | 'unavailable';
   execution_allowed: false;
   automation_state: 'STOPPED' | 'EMERGENCY_STOPPED';
   risk: RiskPreferences | null;
@@ -297,10 +301,15 @@ async function accountOrders(accountId: string): Promise<ApiResponse<LedgerSnaps
 
 async function accountContextRequest(path = '', body?: Record<string, unknown>): Promise<ApiResponse<AccountContext>> {
   if (!API_BASE && import.meta.env.PROD) return { data: null, error: 'Trading backend is not configured.', status: 503 };
-  const result = await apiFetch<AccountContext>(`${API_BASE}/api/account-context${path}`, body ? { method: 'POST', body: JSON.stringify(body), cache: 'no-store' } : { cache: 'no-store' }, { retries: 0 });
+  const result = await apiFetch<AccountContext>(`${API_BASE}/api/account-context${path}`, body ? { method: 'POST', body: JSON.stringify(body), cache: 'no-store' } : { cache: 'no-store' }, { retries: 0, timeout: path==='/session'?30000:10000 });
   const context = result.data;
   if (context && (!Number.isSafeInteger(context.revision) || context.revision < 0 ||
-      !Array.isArray(context.accounts) || context.broker_session_connected !== false || context.execution_allowed !== false ||
+      !Array.isArray(context.accounts) || typeof context.broker_session_connected !== 'boolean' || context.execution_allowed !== false ||
+      (context.broker_session_connected && (!context.broker_session_available || !Number.isFinite(context.session_balance) ||
+        !context.session_checked_at || !Number.isFinite(Date.parse(context.session_checked_at)) ||
+        (context.session_balance??-1)<0 || Date.parse(context.session_checked_at)>Date.now()+2000 ||
+        Date.now()-Date.parse(context.session_checked_at)>45000 ||
+        !context.accounts.some(a=>a.account_id===context.selected_account_id&&a.status==='active'))) ||
       !['STOPPED','EMERGENCY_STOPPED'].includes(context.automation_state))) {
     return { data: null, error: 'Account service returned an uncertified context.', status: 502 };
   }
@@ -312,6 +321,7 @@ export const api = {
     get: () => accountContextRequest(),
     orders: accountOrders,
     discover: (token: string) => accountContextRequest('/discover', { token }),
+    connectSession: (accountId: string, revision: number, token: string) => accountContextRequest('/session', { account_id: accountId, revision, token }),
     select: (accountId: string) => accountContextRequest('/select', { account_id: accountId }),
     disconnect: () => accountContextRequest('/disconnect', {}),
     saveRisk: (accountId: string, risk: RiskPreferences) => accountContextRequest('/risk', { account_id: accountId, risk }),

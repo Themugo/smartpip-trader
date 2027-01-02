@@ -44,11 +44,11 @@ class SupabaseManager:
         """
         if action not in {"get", "begin", "complete", "select", "disconnect", "risk", "emergency_stop", "reset_stop"}:
             raise ValueError("Unsupported account context action")
-        return await self._secure_rpc("smartpip_account_context", {"p_action": action, "p_user_id": user_id, **arguments})
+        return await self._secure_rpc("smartpip_account_context", {**arguments, "p_action": action, "p_user_id": user_id})
 
     async def order_ledger(self, action: str, user_id: str, account_id: str, **arguments) -> dict:
         """Server-side durable ledger; no broker requests or user-supplied principal."""
-        if action not in {"list", "request", "submit", "ambiguous", "acknowledge", "settle", "reject", "expire"}:
+        if action not in {"list", "pending", "request", "submit", "ambiguous", "acknowledge", "settle", "reject", "expire"}:
             raise ValueError("Unsupported order ledger action")
         return await self._secure_rpc("smartpip_order_ledger",
             {**arguments, "p_action": action, "p_user_id": user_id, "p_account_id": account_id})

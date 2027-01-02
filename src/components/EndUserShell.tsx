@@ -25,6 +25,9 @@ export function EndUserShell({ user, view, onViewChange, onSignOut, onSignIn, au
   const [theme, setTheme] = useState<'light' | 'dark'>(() => localStorage.getItem('smartpip:theme') === 'light' ? 'light' : 'dark');
   useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem('smartpip:theme', theme); }, [theme]);
   const selected = account?.accounts.find(a => a.account_id === account.selected_account_id);
+  const connected=Boolean(selected&&account?.broker_session_connected&&account.session_checked_at&&
+    Date.now()-Date.parse(account.session_checked_at)<=45000);
+  const balance=connected?account?.session_balance:selected?.balance;
   return <div className="terminal-shell">
     <header className="terminal-header">
       <button className="brand" onClick={() => onViewChange('trade')} aria-label="SmartPip Trader home">
@@ -36,7 +39,7 @@ export function EndUserShell({ user, view, onViewChange, onSignOut, onSignIn, au
       <div className="header-actions">
         <button className="account-button" onClick={()=>onViewChange('settings')}>
           <span className={selected?.account_type==='real'?'mode real':'mode'}>{selected ? selected.account_type.toUpperCase() : 'PREVIEW'}</span>
-          <span className="account-label">{selected ? `${selected.currency} ${selected.balance.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})}` : 'No broker session'}</span><ChevronDown size={14}/>
+          <span className="account-label">{selected ? `${selected.currency} ${(balance??selected.balance).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})}` : 'No broker session'}</span><ChevronDown size={14}/>
         </button>
         <button className="icon-button" aria-label={theme==='dark'?'Switch to light mode':'Switch to dark mode'} onClick={()=>setTheme(t=>t==='dark'?'light':'dark')}>{theme==='dark'?<Sun size={17}/>:<Moon size={17}/>}</button>
         {user ? <button className="icon-button" title="Sign out" aria-label="Sign out" onClick={onSignOut}><LogOut size={17}/></button> :
@@ -45,9 +48,9 @@ export function EndUserShell({ user, view, onViewChange, onSignOut, onSignIn, au
     </header>
     <div className="context-strip">
       <span><i className={`status-light ${feed==='live'?'positive':''}`}/> Market data: <b>{feed==='live'?'Live':feed==='stale'?'Stale':feed==='waiting'?'Waiting for ticks':'Disconnected'}</b></span>
-      <span>Broker session: <b>Not connected</b></span>
+      <span>Broker session: <b>{connected?'Connected · read only':'Not connected'}</b></span>
       <span>Automation: <b>{account?.automation_state ? account.automation_state.toLowerCase() : 'Unavailable'}</b></span>
-      {selected && <span>Balance snapshot · {account?.verified_at ? new Date(account.verified_at).toLocaleTimeString() : '—'}</span>}
+      {selected && <span>{connected?'Broker balance checked':'Balance snapshot'} · {connected&&account?.session_checked_at?new Date(account.session_checked_at).toLocaleTimeString():account?.verified_at ? new Date(account.verified_at).toLocaleTimeString() : '—'}</span>}
       {!authConfigured && <span className="warning-text">Authentication not configured · read-only public preview</span>}
     </div>
     <main className="terminal-main">{children}</main>

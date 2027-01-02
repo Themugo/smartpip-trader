@@ -62,6 +62,7 @@ def setup_routes(app: FastAPI, trading_system):
     async def readiness(request: Request):
         _check_rate(request)
         task = getattr(app.state, "market_runtime_task", None)
+        reconciliation_task = getattr(app.state, "account_reconciliation_task", None)
         checks = {
             "market_runtime": "running" if task is not None and not task.done() else "unavailable",
             "market_data": "fresh" if trading_system.market_data_fresh() else "unavailable_or_stale",
@@ -70,6 +71,7 @@ def setup_routes(app: FastAPI, trading_system):
             "broker_sessions": "not_certified",
             "execution_worker": "locked",
             "order_reconciliation": "not_certified",
+            "account_reconciliation_runtime": "running_read_only" if reconciliation_task is not None and not reconciliation_task.done() else "unavailable",
         }
         # Candidate policy locks execution independently of reachability.
         return JSONResponse({"status": "not_ready", "scope": "trading_readiness", "execution_allowed": False,

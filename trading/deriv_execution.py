@@ -191,6 +191,12 @@ class DerivExecutionAdapter:
         self._issued_quotes[issued.id] = (issued, now + self._quote_ttl, session, symbol, contract_type.upper(), currency)
         return issued
 
+    def quote_expires_at(self, proposal: DerivProposal) -> float:
+        quote = self._issued_quotes.get(proposal.id)
+        if quote is None or quote[0] is not proposal or quote[2] != self._session_identity():
+            raise PermissionError("Quote is not bound to current session")
+        return time.time() + max(0.0, quote[1] - time.monotonic())
+
     async def buy(self, proposal: DerivProposal, max_price: Optional[float] = None, timeout: float = 8.0) -> DerivTrade:
         if self.read_only:
             raise PermissionError("Broker execution is not certified")
@@ -291,6 +297,52 @@ class DerivExecutionAdapter:
             raise
         finally:
             self._contract_waiters.pop(cid, None)
+
+    async def read_settlement(self, *, contract_id: str, market: str, accepted_stake: float,
+                              purchase_transaction_id: str) -> Optional[Dict[str, Any]]:
+        """Read a durable owned contract after restart; caller supplies ledger identity.
+
+        Require terminal contract evidence AND a matching scoped statement sale.
+        No inference from quote payout, market direction, or entry timestamps.
+        """
+        from datetime import datetime, timezone
+        cid = str(contract_id)
+        session = self._session_identity()
+        if not self.connection.authorized or not cid.isdigit():
+            raise PermissionError("Verified broker contract required")
+        response = await self.connection.request({"proposal_open_contract": 1, "contract_id": int(cid)})
+        contract = response.get("proposal_open_contract") or {}
+        if (response.get("error") or str(contract.get("contract_id")) != cid
+            or contract.get("underlying_symbol") != market or session != self._session_identity()):
+            raise RuntimeError("Contract evidence mismatch")
+        if not self._is_terminal(contract):
+            return None
+        ids = contract.get("transaction_ids") or {}
+        if str(ids.get("buy")) != purchase_transaction_id or ids.get("sell") is None:
+            raise RuntimeError("Settlement transaction evidence unavailable")
+        if not math.isclose(float(contract["buy_price"]), accepted_stake, rel_tol=0, abs_tol=1e-8):
+            raise RuntimeError("Contract stake mismatch")
+        sale_id = str(ids["sell"])
+        statement = await self.connection.request({"statement": 1, "action_type": "sell", "limit": 100})
+        if statement.get("error") or session != self._session_identity() or not self.connection.authorized:
+            raise RuntimeError("Settlement statement unavailable")
+        transactions = (statement.get("statement") or {}).get("transactions")
+        if not isinstance(transactions, list) or len(transactions) > 100:
+            raise RuntimeError("Invalid statement")
+        matches = [tx for tx in transactions if str(tx.get("contract_id")) == cid
+                   and str(tx.get("transaction_id")) == sale_id and tx.get("action_type") == "sell"]
+        if len(matches) != 1:
+            raise RuntimeError("Settlement statement evidence unavailable")
+        tx = matches[0]
+        if isinstance(tx.get("amount"), bool) or isinstance(tx.get("transaction_time"), bool):
+            raise RuntimeError("Invalid statement values")
+        amount, epoch = float(tx["amount"]), float(tx["transaction_time"])
+        if (not math.isfinite(amount) or amount < 0 or not math.isfinite(epoch) or epoch <= 0
+            or epoch > time.time()+5 or not math.isclose(amount,float(contract["sell_price"]),rel_tol=0,abs_tol=1e-8)
+            or not math.isclose(amount-accepted_stake,float(contract["profit"]),rel_tol=0,abs_tol=1e-8)):
+            raise RuntimeError("Inconsistent settlement evidence")
+        return {"contract_id":cid,"transaction_id":sale_id,"actual_payout":amount,
+                "settled_at":datetime.fromtimestamp(epoch,timezone.utc).isoformat()}
 
     async def sell(self, contract_id: str, price: float = 0.0, timeout: float = 8.0) -> Dict[str, Any]:
         if self.read_only:

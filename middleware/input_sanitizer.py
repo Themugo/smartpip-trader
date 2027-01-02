@@ -347,7 +347,7 @@ def create_sanitize_middleware(sanitizer: InputSanitizer):
     async def middleware(request: Request, call_next):
         # Account discovery validates a SecretStr in its own strict schema.
         # Do not transform or echo an opaque broker credential.
-        if request.url.path.rstrip("/") == "/api/account-context/discover":
+        if request.url.path.rstrip("/") in {"/api/account-context/discover", "/api/account-context/session"}:
             return await call_next(request)
         # Only sanitize POST, PUT, PATCH requests
         if request.method in ["POST", "PUT", "PATCH"]:

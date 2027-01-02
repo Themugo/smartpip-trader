@@ -44,6 +44,8 @@ async def lifespan(app: FastAPI):
     """Lifespan context manager for FastAPI."""
     platform_task = asyncio.create_task(platform.run(), name="smartpip-trading-system")
     app.state.market_runtime_task = platform_task
+    account_task = asyncio.create_task(app.state.account_runtime.run(), name="account-reconciliation")
+    app.state.account_reconciliation_task = account_task
     
     # Start health monitoring
     health_monitor.start_monitoring()
@@ -54,19 +56,27 @@ async def lifespan(app: FastAPI):
     # Start timeline session
     timeline_manager.start_session()
     
-    yield
-    
-    # Cleanup
-    health_monitor.stop_monitoring()
-    qa_system.stop_continuous_validation()
-    timeline_manager.end_session()
-    await platform.connection.close()
-    if not platform_task.done():
-        platform_task.cancel()
+    try:
+        yield
+    finally:
+
+        # Cleanup
+        account_task.cancel()
         try:
-            await platform_task
+            await account_task
         except asyncio.CancelledError:
             pass
+        await app.state.account_runtime.close()
+        health_monitor.stop_monitoring()
+        qa_system.stop_continuous_validation()
+        timeline_manager.end_session()
+        await platform.connection.close()
+        if not platform_task.done():
+            platform_task.cancel()
+            try:
+                await platform_task
+            except asyncio.CancelledError:
+                pass
 
 app = FastAPI(
     title="SmartPip Trading Platform",
