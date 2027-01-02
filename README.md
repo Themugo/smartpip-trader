@@ -1,6 +1,6 @@
 # SmartPip Trader v4.0
 
-> **RC4 Phase 12 draft — read-only containment.** The candidate provides a public market terminal and authenticated, durable account ownership and expiring Deriv account discovery snapshots, account-specific risk preferences and emergency-stop state (migration not applied to production). Broker sessions, orders, real trading and automation are not certified or enabled. Do not promote to production until the release blockers in [Phase 12 evidence](docs/phase12/RELEASE-CANDIDATE.md) are resolved. Historical feature lists and API examples below describe the existing codebase, not certified customer access. The authoritative backend and account authorization boundaries are documented in Phase 12.
+> **RC4 Phase 12 draft — read-only containment.** The candidate provides a public market terminal and authenticated, durable account ownership and expiring Deriv account discovery snapshots, account-specific risk preferences and emergency-stop state (migration not applied to production). An account-owned durable order ledger migration and read-only portfolio are included; the adapter and reconciliation worker are not yet integrated. Broker sessions, orders, real trading and automation are not certified or enabled. Production eligibility is explicitly blocked by deploy/rc4-release.json; previews emit /release-info.json. Do not promote to production until the release blockers in [Phase 12 evidence](docs/phase12/RELEASE-CANDIDATE.md) are resolved. Historical feature lists and API examples below describe the existing codebase, not certified customer access. The authoritative backend and account authorization boundaries are documented in Phase 12.
 
 **AI-powered trading platform for Deriv Volatility Indices** — React frontend, FastAPI backend, Supabase edge functions, ensemble ML, and institutional-grade risk management.
 
@@ -25,7 +25,7 @@
 
 ## Deployment architecture
 
-The Vite/React frontend is deployed as a static application (for example on Vercel). The FastAPI trading backend is a separate long-running service (for example Render/Fly.io). Set `VITE_API_URL` in the frontend deployment to the backend origin. Keep `DERIV_API_TOKEN` strictly server-side; it must never be a `VITE_*` variable.
+The Vite/React frontend is deployed as a static application (for example on Vercel). The FastAPI trading backend is a separate long-running service (for example Render/Fly.io). Set `VITE_API_URL` in the frontend deployment to the backend origin. No authorized SmartPip Trader backend or Supabase project is currently identified, and external setup is intentionally pending. Keep `DERIV_API_TOKEN` strictly server-side; it must never be a `VITE_*` variable.
 
 ## Quick start
 

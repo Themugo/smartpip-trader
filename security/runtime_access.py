@@ -11,9 +11,10 @@ from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
 
-PUBLIC_READ = frozenset({"/api/health", "/api/markets", "/api/signals"})
+PUBLIC_READ = frozenset({"/api/health", "/api/readiness", "/api/markets", "/api/signals"})
 CUSTOMER_PATHS = {
     ("GET", "/api/account-context"),
+    ("GET", "/api/account-context/orders"),
     ("POST", "/api/account-context/discover"),
     ("POST", "/api/account-context/select"),
     ("POST", "/api/account-context/disconnect"),

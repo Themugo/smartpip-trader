@@ -59,6 +59,7 @@ class TradingSystem:
         self._pending_contract_tasks = {}
         self._canonical_trades = {}
         self._last_tick_epoch = 0.0
+        self._last_tick_symbol = None
         self.monitor = TradeMonitor()
         self.risk_manager = RiskManager()
         self.zero_loss_risk_manager = ZeroLossRiskManager()
@@ -200,6 +201,8 @@ class TradingSystem:
     async def _on_disconnect(self):
         """Callback when connection is lost"""
         system_logger.warning("Disconnected from Deriv API", reconnect_attempts=self.connection.reconnect_attempts)
+        self._last_tick_epoch = 0.0
+        self._last_tick_symbol = None
         self.metrics.increment_counter("disconnections")
     
     async def connect(self) -> bool:
@@ -226,6 +229,10 @@ class TradingSystem:
         self.market.set_market(market)
         self.price_history.clear()
         self.last_20_digits = []
+        self.digit_history.clear()
+        self._last_tick_epoch = 0.0
+        self._last_tick_symbol = None
+        self.best_prediction = None
         logger.info(f"Switched to market: {market}")
     
     def start_bot(self):
@@ -263,18 +270,30 @@ class TradingSystem:
             self.metrics.stop_timer("process_tick")
             return
         
-        self.current_price = float(price)
-        self.price_history.append(self.current_price)
-        
-        # Extract last digit for analysis
-        price_str = format(self.current_price, ".8f").rstrip("0")
-        last_digit = int(price_str[-1]) if price_str and price_str[-1].isdigit() else 0
-        self.last_20_digits.append(last_digit)
+        # Broker data must carry its own valid timestamp and explicit precision.
+        # Do not replace a missing epoch with local time or strip significant
+        # trailing zeroes when deriving the last digit.
+        try:
+            price = float(price)
+            epoch = float(tick_data["epoch"])
+            precision = tick_data["pip_size"]
+            if (not math.isfinite(price) or price <= 0 or not math.isfinite(epoch)
+                or epoch <= 0 or epoch > time.time() + 2 or epoch < self._last_tick_epoch
+                or isinstance(precision, bool) or not isinstance(precision, int) or not 0 <= precision <= 10):
+                raise ValueError("Invalid tick")
+        except (KeyError, ValueError, TypeError, OverflowError):
+            self.metrics.stop_timer("process_tick")
+            return
+        self.current_price = price
+        self.price_history.append(price)
+        price_str = format(price, f".{precision}f")
+        self.last_20_digits.append(int(price_str[-1]))
         if len(self.last_20_digits) > 100:
             self.last_20_digits = self.last_20_digits[-100:]
-        self.digit_history.append(last_digit)
-        self._last_tick_epoch = float(tick_data.get("epoch") or time.time())
-        
+        self.digit_history.append(self.last_20_digits[-1])
+        self._last_tick_epoch = epoch
+        self._last_tick_symbol = symbol
+
         # Run analysis without execution-result caching. A stale AI decision can
         # become a real-money order within seconds on synthetic indices.
         analysis_data = {
@@ -303,6 +322,11 @@ class TradingSystem:
             f"Conf: {self.best_prediction.confidence if self.best_prediction else 0:.0f}%"
         )
     
+    def market_data_fresh(self):
+        age = time.time() - self._last_tick_epoch
+        return bool(self.connection.connected and self._last_tick_symbol == self.market.get_current_market()
+                    and self._last_tick_epoch > 0 and -2 <= age <= self.settings.decision_ttl_seconds)
+
     async def execute_intelligent_trade(self) -> Optional[str]:
         """Run the canonical AI -> quote -> risk -> buy path.
 
@@ -327,7 +351,7 @@ class TradingSystem:
 
             symbol = self.market.get_current_market()
             now = time.time()
-            if now - self._last_tick_epoch > self.settings.decision_ttl_seconds:
+            if not self.market_data_fresh():
                 logger.info("Trade blocked: stale market data")
                 return None
             last_trade = self._last_trade_at_by_symbol.get(symbol, 0.0)
@@ -423,7 +447,7 @@ class TradingSystem:
                 min_expected_value=self.settings.min_expected_value,
                 min_probability=self.settings.min_confidence / 100.0,
                 model_ready=bool(intel.get("pipeline_ok", True)),
-                market_data_fresh=(time.time() - self._last_tick_epoch) <= self.settings.decision_ttl_seconds,
+                market_data_fresh=self.market_data_fresh(),
             )
             if not approval.approved:
                 logger.info("Trade blocked by final approval gate: %s", "; ".join(approval.reasons))

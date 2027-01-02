@@ -56,6 +56,18 @@ class FixtureStorage:
                 "verified_at": datetime.fromtimestamp(state["expires"]-300,timezone.utc).isoformat() if visible else None,
                 "expires_at": datetime.fromtimestamp(state["expires"],timezone.utc).isoformat() if visible else None}
 
+    async def order_ledger(self, action, uid, account_id):
+        self.calls.append((action, uid, {"account_id": account_id}))
+        state = self.rows.get(uid, {})
+        if state.get("expires", 0) <= time.time() or state.get("selected_account_id") != account_id:
+            return {"error_code": "account_not_verified"}
+        account = next(a for a in state["accounts"] if a["account_id"] == account_id)
+        return {"account_id": account_id, "environment": account["account_type"],
+                "currency": account["currency"], "revision": state["revision"],
+                "scope": "recorded_orders_only", "broker_history_certified": False,
+                "total_orders": 0, "settled_orders": 0, "recorded_realized_pnl": None,
+                "known_open_exposure": None, "unresolved_submissions": 0, "orders": []}
+
 
 @pytest.fixture
 def client(monkeypatch):
@@ -212,3 +224,20 @@ def test_account_risk_and_emergency_stop_are_account_specific(client):
     assert stopped["automation_state"] == "EMERGENCY_STOPPED" and stopped["execution_allowed"] is False
     reset = client.post("/api/account-context/reset-stop", headers=a, json={"account_id":aid}).json()
     assert reset["automation_state"] == "STOPPED" and reset["execution_allowed"] is False
+
+def test_order_ledger_requires_selected_owned_account(client):
+    path = "/api/account-context/orders"
+    assert client.get(path, params={"account_id": "token-demo"}).status_code == 401
+    assert client.get(path, params={"account_id": "token-demo"}, headers=headers("user-a")).status_code == 403
+    client.storage.rows["a"] = {"revision": 7, "expires": time.time()+300,
+        "accounts": [{"account_id": "token-demo", "account_type": "demo", "currency": "USD"}],
+        "selected_account_id": "token-demo"}
+    response = client.get(path, params={"account_id": "token-demo"}, headers=headers("user-a"))
+    assert response.status_code == 200
+    assert response.json()["broker_history_certified"] is False
+    assert response.json()["recorded_realized_pnl"] is None
+    assert "no-store" in response.headers["cache-control"]
+    assert client.get(path, params={"account_id": "token-demo"}, headers=headers("user-b")).status_code == 403
+    assert client.get(path, params={"account_id": "other-demo"}, headers=headers("user-a")).status_code == 403
+    client.storage.rows["a"]["expires"] = 0
+    assert client.get(path, params={"account_id": "token-demo"}, headers=headers("user-a")).status_code == 403

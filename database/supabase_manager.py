@@ -44,23 +44,56 @@ class SupabaseManager:
         """
         if action not in {"get", "begin", "complete", "select", "disconnect", "risk", "emergency_stop", "reset_stop"}:
             raise ValueError("Unsupported account context action")
+        return await self._secure_rpc("smartpip_account_context", {"p_action": action, "p_user_id": user_id, **arguments})
+
+    async def order_ledger(self, action: str, user_id: str, account_id: str, **arguments) -> dict:
+        """Server-side durable ledger; no broker requests or user-supplied principal."""
+        if action not in {"list", "request", "submit", "ambiguous", "acknowledge", "settle", "reject", "expire"}:
+            raise ValueError("Unsupported order ledger action")
+        return await self._secure_rpc("smartpip_order_ledger",
+            {**arguments, "p_action": action, "p_user_id": user_id, "p_account_id": account_id})
+
+    async def _secure_rpc(self, name: str, body: dict) -> dict:
         if not self.url.startswith("https://") or not self.key:
-            raise RuntimeError("Account context storage is not configured")
-        body = {"p_action": action, "p_user_id": user_id, **arguments}
+            raise RuntimeError("Account storage is not configured")
         try:
             async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
                 response = await client.post(
-                    f"{self.url.rstrip('/')}/rest/v1/rpc/smartpip_account_context",
+                    f"{self.url.rstrip('/')}/rest/v1/rpc/{name}",
                     headers=self.headers, json=body,
                 )
             response.raise_for_status()
             result = response.json()
             if not isinstance(result, dict):
-                raise ValueError("Unexpected account context result")
+                raise ValueError("Unexpected storage result")
             return result
         except (httpx.HTTPError, ValueError, TypeError):
             # Never log service-role credentials, response bodies or user data.
-            raise RuntimeError("Account context storage unavailable") from None
+            raise RuntimeError("Account storage unavailable") from None
+
+    async def readiness(self) -> str:
+        """Verify authoritative account schema access without reading rows or mutating data."""
+        if not self.url.startswith("https://") or not self.key:
+            return "unconfigured"
+        try:
+            async with httpx.AsyncClient(timeout=3.0, follow_redirects=False) as client:
+                response = await client.get(
+                    f"{self.url.rstrip('/')}/rest/v1/broker_connections",
+                    params={"select": "id,verified_at,emergency_stopped_at", "limit": 0},
+                    headers=self.headers,
+                )
+                response.raise_for_status()
+                if response.json() != []:
+                    return "unavailable"
+                ledger = await client.get(
+                    f"{self.url.rstrip('/')}/rest/v1/trades",
+                    params={"select": "id,order_state,order_key,owner_id", "limit": 0},
+                    headers=self.headers,
+                )
+                ledger.raise_for_status()
+                return "reachable" if ledger.json() == [] else "unavailable"
+        except (httpx.HTTPError, ValueError, TypeError):
+            return "unavailable"
 
     def save_trade(self, trade: Dict[str, Any]) -> bool:
         payload = {
@@ -80,7 +113,7 @@ class SupabaseManager:
         return result is not None
 
     def get_recent_trades(self, limit: int = 20) -> List[Dict[str, Any]]:
-        params = f"?order=entry_time.desc&limit={limit}"
+        params = f"?owner_id=is.null&order=entry_time.desc&limit={limit}"
         result = self._request("GET", "trades", params=params)
         return result or []
 

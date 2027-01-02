@@ -19,11 +19,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: npm
       - run: npm ci
+      - run: node qa/test-release-guard.mjs
+      - name: Enforce production eligibility
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        env:
+          SMARTPIP_REQUIRE_PRODUCTION_RELEASE: 'true'
+          VITE_API_URL: ${{ vars.SMARTPIP_API_ORIGIN }}
+          VITE_SUPABASE_URL: ${{ vars.SMARTPIP_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.SMARTPIP_SUPABASE_PUBLISHABLE_KEY }}
+        run: node scripts/release-guard.mjs
       - run: npm run lint
       - run: npm run typecheck
       - run: npm run test:run
@@ -57,6 +68,8 @@ jobs:
       DERIV_ACCOUNT_ID: ''
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -88,6 +101,8 @@ jobs:
       PGPASSWORD: isolated-ci-only
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Certify migrations and role isolation on disposable PostgreSQL
         run: |
           psql -v ON_ERROR_STOP=1 -f qa/rc4-db-bootstrap.sql
@@ -104,14 +119,9 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - name: Login to container registry on main
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-        uses: docker/login-action@v3
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
       - uses: docker/metadata-action@v5
         id: meta
         with:
@@ -123,11 +133,46 @@ jobs:
         with:
           context: .
           file: ./deploy/Dockerfile
-          push: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
-          tags: ${{ steps.meta.outputs.tags }}
+          load: true
+          push: false
+          tags: smartpip-rc4:ci
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Smoke test actual image with network and credentials disabled
+        run: |
+          set -euo pipefail
+          docker run --network none -d --name smartpip-rc4-smoke \
+            -e ENVIRONMENT=testing -e TESTING=true -e LIVE_TRADING_ENABLED=false \
+            -e DERIV_API_TOKEN= -e DERIV_ACCOUNT_ID= -e DERIV_DEMO_ONLY=true smartpip-rc4:ci
+          trap 'docker rm -f smartpip-rc4-smoke >/dev/null' EXIT
+          for attempt in $(seq 1 90); do
+            if docker exec smartpip-rc4-smoke curl --fail --silent http://127.0.0.1:8080/api/health >/dev/null; then break; fi
+            sleep 2
+          done
+          docker exec smartpip-rc4-smoke python -c 'import json,urllib.request; r=json.load(urllib.request.urlopen("http://127.0.0.1:8080/api/health",timeout=5)); assert r["scope"]=="process_liveness" and r["execution_allowed"] is False'
+          test "$(docker exec smartpip-rc4-smoke curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/readiness)" = 503
+          test "$(docker exec smartpip-rc4-smoke curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8080/api/trade)" = 401
+          test "$(docker exec smartpip-rc4-smoke id -u)" != 0
+          docker exec smartpip-rc4-smoke sh -c 'test ! -d /app/.git && test ! -f /app/.env'
+      - name: Login to container registry on main
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish only the smoke-tested image
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            docker tag smartpip-rc4:ci "$tag"
+            docker push "$tag"
+          done <<< "$IMAGE_TAGS"
 
   release-evidence:
     needs: [frontend, backend, database, build]
@@ -135,6 +180,6 @@ jobs:
     steps:
       - name: Record verified build scope (not a deployment)
         run: |
-          echo 'SmartPip Trader checks and container build passed.'
+          echo 'SmartPip Trader automated checks and container build passed; this is not trading or production certification.'
           echo 'Vercel Git integration is separate; confirm its production commit and URL independently.'
           echo 'Expected frontend: https://smartpip-trader.vercel.app/'

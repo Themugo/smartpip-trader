@@ -2,7 +2,7 @@
 
 ## RC4 candidate boundary
 
-The Phase 12 candidate deliberately starts the legacy shared runtime read-only. Customer execution is disabled; a verified, expiring Deriv account snapshot is not a trading session. The existing account-context service persists verified ownership, selection revision, risk preferences and emergency-stop state using the account-context migration/RPC. No broker credential is persisted. The process-local canonical adapter guards are not a durable ledger, order reconciliation service or customer execution worker. See [Phase 12 evidence](phase12/RELEASE-CANDIDATE.md) for the outstanding release gates.
+The Phase 12 candidate deliberately starts the legacy shared runtime read-only. Customer execution is disabled; a verified, expiring Deriv account snapshot is not a trading session. The existing account-context service persists verified ownership, selection revision, risk preferences and emergency-stop state using the account-context migration/RPC. No broker credential is persisted. The account-owned order ledger migration extends the existing trades table and supplies a transactional service-role-only RPC for order state/idempotency and settlement evidence. Customer access is read-only and selected-account scoped. It is not connected to the process-local adapter, verified broker sessions or an account execution worker; broker reconciliation remains incomplete. The RC4 release policy blocks production builds pending original acceptance criteria. See [Phase 12 evidence](phase12/RELEASE-CANDIDATE.md) for the outstanding release gates.
 
 ## Target live trading authority
 

@@ -126,3 +126,94 @@ BEGIN
 END $$;
 RESET ROLE;
 SELECT 'PASS RC4 account ownership, expiry, disconnect races, legacy isolation and role privileges' AS certification;
+
+-- Canonical existing trades table: account isolation, atomic claim, recovery and
+-- settlement evidence. These are disposable synthetic rows, not broker trades.
+SET ROLE service_role;
+DO $$
+DECLARE
+  a uuid := '10000000-0000-0000-0000-000000000001';
+  b uuid := '10000000-0000-0000-0000-000000000002';
+  k1 uuid := '20000000-0000-0000-0000-000000000001';
+  k2 uuid := '20000000-0000-0000-0000-000000000002';
+  k3 uuid := '20000000-0000-0000-0000-000000000003';
+  k4 uuid := '20000000-0000-0000-0000-000000000004';
+  g uuid;
+  r jsonb;
+  q jsonb;
+  q2 jsonb;
+  ack jsonb;
+  settle jsonb;
+  data jsonb := '[{"account_id":"owned-demo","account_type":"demo","currency":"USD","balance":1000.25,"status":"active"},{"account_id":"owned-real","account_type":"real","currency":"USD","balance":7.50,"status":"active"}]';
+BEGIN
+  g := (public.smartpip_account_context(a,'begin')->>'generation')::uuid;
+  PERFORM public.smartpip_account_context(a,'complete',g,data);
+  PERFORM public.smartpip_account_context(a,'select',NULL,NULL,'owned-demo');
+  PERFORM public.smartpip_account_context(a,'risk',NULL,NULL,'owned-demo',
+    '{"max_stake":2,"daily_loss_limit":5,"max_open_contracts":1,"max_trades_per_hour":10,"cooldown_seconds":0}');
+  q := jsonb_build_object('market','R_100','contract_type','CALL','direction','RISE','currency','USD',
+    'requested_stake',1,'quoted_stake',1,'potential_payout',1.8,'quote_id','fixture-quote-1',
+    'quote_expires_at',clock_timestamp()+interval '20 seconds');
+  q2 := q || '{"quote_id":"fixture-quote-2"}';
+  IF public.smartpip_order_ledger(b,'owned-demo','list')->>'error_code' IS DISTINCT FROM 'account_not_verified' THEN RAISE EXCEPTION 'cross-user ledger list'; END IF;
+  IF public.smartpip_order_ledger(b,'owned-demo','request',k1,q)->>'error_code' IS DISTINCT FROM 'account_not_verified' THEN RAISE EXCEPTION 'cross-user order'; END IF;
+  IF public.smartpip_order_ledger(a,'owned-demo','request',k1,q)->>'state' IS DISTINCT FROM 'requested' THEN RAISE EXCEPTION 'order reservation'; END IF;
+  IF public.smartpip_order_ledger(a,'owned-demo','request',k1,q)->>'duplicate' IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 'idempotent reserve'; END IF;
+  IF public.smartpip_order_ledger(a,'owned-demo','request',k1,q || '{"market":"R_50"}')->>'error_code' IS DISTINCT FROM 'idempotency_conflict' THEN RAISE EXCEPTION 'idempotency payload mismatch'; END IF;
+  IF public.smartpip_order_ledger(a,'owned-demo','request',k2,q)->>'error_code' IS DISTINCT FROM 'duplicate_quote' THEN RAISE EXCEPTION 'duplicate quote'; END IF;
+  IF public.smartpip_order_ledger(a,'owned-demo','submit',k1)->>'claim_acquired' IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 'submission claim'; END IF;
+  IF public.smartpip_order_ledger(a,'owned-demo','submit',k1)->>'error_code' IS DISTINCT FROM 'submission_already_claimed' THEN RAISE EXCEPTION 'duplicate submission'; END IF;
+  IF public.smartpip_order_ledger(a,'owned-demo','ambiguous',k1)->>'state' IS DISTINCT FROM 'reconciliation_required' THEN RAISE EXCEPTION 'uncertain purchase'; END IF;
+  PERFORM public.smartpip_order_ledger(a,'owned-demo','request',k2,q2);
+  IF public.smartpip_order_ledger(a,'owned-demo','submit',k2)->>'error_code' IS DISTINCT FROM 'reconciliation_required' THEN RAISE EXCEPTION 'unresolved order allowed new buy'; END IF;
+  r := public.smartpip_order_ledger(a,'owned-demo','list');
+  IF (r->>'unresolved_submissions')::int IS DISTINCT FROM 1 OR r->>'recorded_realized_pnl' IS NOT NULL THEN RAISE EXCEPTION 'fabricated P&L or unresolved state hidden'; END IF;
+  -- Selected account changes, but already-originated contracts can reconcile.
+  PERFORM public.smartpip_account_context(a,'select',NULL,NULL,'owned-real');
+  IF public.smartpip_order_ledger(a,'owned-real','request',k3,q || '{"quote_id":"fixture-real","currency":"USD"}')->>'error_code' IS DISTINCT FROM 'account_execution_blocked' THEN RAISE EXCEPTION 'real reservation allowed'; END IF;
+  IF public.smartpip_order_ledger(a,'owned-demo','list')->>'error_code' IS DISTINCT FROM 'account_not_verified' THEN RAISE EXCEPTION 'unselected ledger read allowed'; END IF;
+  ack := jsonb_build_object('contract_id','fixture-contract','transaction_id','fixture-purchase','accepted_stake',1,'entry_price',100,
+     'opened_at',clock_timestamp());
+  IF public.smartpip_order_ledger(b,'owned-demo','acknowledge',k1,ack)->>'error_code' IS DISTINCT FROM 'account_not_verified' THEN RAISE EXCEPTION 'foreign acknowledgement'; END IF;
+  IF public.smartpip_order_ledger(a,'owned-demo','acknowledge',k1,ack)->>'state' IS DISTINCT FROM 'open' THEN RAISE EXCEPTION 'reconciled acknowledgement not saved'; END IF;
+  PERFORM public.smartpip_account_context(a,'select',NULL,NULL,'owned-demo');
+  IF public.smartpip_order_ledger(a,'owned-demo','submit',k2)->>'error_code' IS DISTINCT FROM 'stale_order' THEN RAISE EXCEPTION 'old account revision submitted'; END IF;
+  q2 := q || jsonb_build_object('quote_id','fixture-quote-3','quote_expires_at',clock_timestamp()+interval '20 seconds');
+  PERFORM public.smartpip_order_ledger(a,'owned-demo','request',k3,q2);
+  IF public.smartpip_order_ledger(a,'owned-demo','submit',k3)->>'error_code' IS DISTINCT FROM 'risk_limit' THEN RAISE EXCEPTION 'open exposure cap ignored'; END IF;
+  settle := jsonb_build_object('contract_id','fixture-contract','transaction_id','fixture-settlement','actual_payout',1.8,'settled_at',clock_timestamp());
+  IF public.smartpip_order_ledger(a,'owned-demo','settle',k1,settle || '{"contract_id":"foreign"}')->>'error_code' IS DISTINCT FROM 'invalid_broker_evidence' THEN RAISE EXCEPTION 'wrong contract settled'; END IF;
+  IF public.smartpip_order_ledger(a,'owned-demo','settle',k1,settle)->>'state' IS DISTINCT FROM 'settled' THEN RAISE EXCEPTION 'settlement not saved'; END IF;
+  IF public.smartpip_order_ledger(a,'owned-demo','settle',k1,settle)->>'duplicate' IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 'settlement idempotency'; END IF;
+  r := public.smartpip_order_ledger(a,'owned-demo','list');
+  IF (r->>'recorded_realized_pnl')::numeric IS DISTINCT FROM 0.8 OR (r->>'settled_orders')::int IS DISTINCT FROM 1 THEN RAISE EXCEPTION 'incorrect settlement totals %',r; END IF;
+  IF (r->>'broker_history_certified')::boolean IS DISTINCT FROM false THEN RAISE EXCEPTION 'false broker certification'; END IF;
+  PERFORM public.smartpip_account_context(a,'emergency_stop',NULL,NULL,'owned-demo');
+  IF public.smartpip_order_ledger(a,'owned-demo','submit',k3)->>'error_code' IS DISTINCT FROM 'account_execution_blocked' THEN RAISE EXCEPTION 'emergency stop bypass'; END IF;
+  PERFORM public.smartpip_account_context(a,'reset_stop',NULL,NULL,'owned-demo');
+  q2 := q || jsonb_build_object('quote_id','fixture-quote-4','quote_expires_at',clock_timestamp()+interval '1 second');
+  PERFORM public.smartpip_order_ledger(a,'owned-demo','request',k4,q2);
+  PERFORM pg_sleep(1.1);
+  IF public.smartpip_order_ledger(a,'owned-demo','submit',k4)->>'error_code' IS DISTINCT FROM 'stale_order' THEN RAISE EXCEPTION 'expired quote submitted'; END IF;
+END $$;
+INSERT INTO public.trade_journal(user_id,symbol,contract_type,entry_price,amount,confidence,regime,pnl) VALUES
+ ('10000000-0000-0000-0000-000000000001','R_100','CALL',100,1,70,'fixture',1),
+ ('10000000-0000-0000-0000-000000000002','R_100','CALL',100,1,70,'fixture',9);
+RESET ROLE;
+SET ROLE authenticated;
+SELECT set_config('request.jwt.claim.sub','10000000-0000-0000-0000-000000000001',false);
+DO $$
+BEGIN
+  BEGIN
+    PERFORM public.smartpip_order_ledger('10000000-0000-0000-0000-000000000001','owned-demo','list');
+    RAISE EXCEPTION 'direct customer ledger RPC';
+  EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+  BEGIN
+    PERFORM * FROM public.trades;
+    RAISE EXCEPTION 'direct customer ledger table access';
+  EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+  IF (SELECT count(*) FROM public.trade_journal_analytics) IS DISTINCT FROM 1 THEN RAISE EXCEPTION 'journal view RLS bypass'; END IF;
+  IF (SELECT total_pnl FROM public.trade_journal_analytics) IS DISTINCT FROM 1::numeric THEN RAISE EXCEPTION 'foreign journal metrics'; END IF;
+END $$;
+RESET ROLE;
+SELECT 'PASS RC4 durable order claims, isolation, risk, reconciliation and settlement evidence' AS certification;

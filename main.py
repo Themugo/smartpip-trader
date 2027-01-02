@@ -43,6 +43,7 @@ qa_system = QualityAssurance()
 async def lifespan(app: FastAPI):
     """Lifespan context manager for FastAPI."""
     platform_task = asyncio.create_task(platform.run(), name="smartpip-trading-system")
+    app.state.market_runtime_task = platform_task
     
     # Start health monitoring
     health_monitor.start_monitoring()

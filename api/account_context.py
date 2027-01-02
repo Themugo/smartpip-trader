@@ -11,7 +11,7 @@ from typing import Literal
 from uuid import UUID
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, Field, SecretStr, ValidationError
 from database.supabase_manager import SupabaseManager
 
@@ -82,6 +82,40 @@ class StoredContext(BaseModel):
     emergency_stopped_at: datetime | None = None
 
 
+class LedgerOrder(BaseModel):
+    order_key: UUID
+    market: str
+    contract_type: str
+    direction: str
+    order_state: Literal["requested", "submitted", "open", "settled", "rejected", "expired", "reconciliation_required"]
+    requested_stake: float = Field(gt=0, allow_inf_nan=False)
+    quoted_stake: float = Field(gt=0, allow_inf_nan=False)
+    accepted_stake: float | None = Field(ge=0, allow_inf_nan=False)
+    potential_payout: float = Field(gt=0, allow_inf_nan=False)
+    actual_payout: float | None = Field(ge=0, allow_inf_nan=False)
+    profit: float | None = Field(allow_inf_nan=False)
+    contract_id: str | None
+    requested_at: datetime
+    submitted_at: datetime | None
+    opened_at: datetime | None
+    settled_at: datetime | None
+
+
+class LedgerSnapshot(BaseModel):
+    account_id: str
+    environment: Literal["demo", "real"]
+    currency: str
+    revision: int = Field(ge=0)
+    scope: Literal["recorded_orders_only"]
+    broker_history_certified: Literal[False]
+    total_orders: int = Field(ge=0)
+    settled_orders: int = Field(ge=0)
+    recorded_realized_pnl: float | None = Field(allow_inf_nan=False)
+    known_open_exposure: float | None = Field(ge=0, allow_inf_nan=False)
+    unresolved_submissions: int = Field(ge=0)
+    orders: list[LedgerOrder] = Field(max_length=100)
+
+
 def setup_account_routes(app: FastAPI, storage: SupabaseManager | None = None):
     # Dependency injection is for isolated tests. Production always goes through
     # the existing Supabase adapter; no process-local or mock fallback.
@@ -128,6 +162,25 @@ def setup_account_routes(app: FastAPI, storage: SupabaseManager | None = None):
             "automation_state": "EMERGENCY_STOPPED" if snapshot.emergency_stopped_at else "STOPPED",
             "reason": "Broker execution not certified; verified account balances are snapshots, not live trading sessions.",
         }
+
+    @app.get("/api/account-context/orders")
+    async def orders(request: Request, account_id: str = Query(min_length=1, max_length=100)):
+        # Read only. No browser order creation/settlement endpoints exist in RC4.
+        try:
+            result = await store.order_ledger("list", principal(request), account_id)
+        except (RuntimeError, ValueError, TypeError):
+            raise HTTPException(503, "Order ledger unavailable") from None
+        if result.get("error_code") == "account_not_verified":
+            raise HTTPException(403, "Account is not currently verified for this user")
+        if result.get("error_code"):
+            raise HTTPException(502, "Order ledger unavailable")
+        try:
+            snapshot = LedgerSnapshot.model_validate(result)
+            if snapshot.account_id != account_id:
+                raise ValueError("Invalid account context")
+        except (ValidationError, ValueError, TypeError):
+            raise HTTPException(502, "Invalid order ledger response") from None
+        return snapshot.model_dump(mode="json")
 
     @app.get("/api/account-context")
     async def current(request: Request):

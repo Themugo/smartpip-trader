@@ -10,17 +10,17 @@
  * @version 4.0.0
  */
 
-import { supabase } from './supabase';
+import { supabase, supabaseConfigured, validServiceOrigin, AUTH_TIMEOUT_MS } from './supabase';
 import { VITE_API_URL, VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY } from './env';
 
 // ============================================
 // Configuration
 // ============================================
 
-const EDGE_FUNCTION_URL = VITE_SUPABASE_URL
+const EDGE_FUNCTION_URL = supabaseConfigured
   ? `${VITE_SUPABASE_URL}/functions/v1/trading-api`
   : '';
-const API_BASE = VITE_API_URL.replace(/\/$/, '');
+const API_BASE = validServiceOrigin(VITE_API_URL,import.meta.env.DEV) ? new URL(VITE_API_URL).origin : '';
 const API_V2_BASE = `${API_BASE}/api/v2`;
 
 /** Canonical backend origin. Empty means same-origin (local development). */
@@ -116,13 +116,26 @@ async function apiFetch<T = unknown>(
     retryDelay = DEFAULT_RETRY_DELAY,
   } = config;
 
+  if (import.meta.env.PROD && !/^https:\/\//i.test(url)) {
+    return { data: null, error: 'Service is not configured.', status: 503 };
+  }
+
   // Get auth token
-  const { data: { session } } = await supabase.auth.getSession();
-  const token = session?.access_token ?? VITE_SUPABASE_ANON_KEY;
+  let token='';
+  if(supabaseConfigured){
+    let timer:ReturnType<typeof setTimeout>|undefined;
+    try {
+      const result=await Promise.race([supabase.auth.getSession(),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('Authentication timed out')),AUTH_TIMEOUT_MS)})]);
+      if(result.error)throw result.error;
+      token=result.data.session?.access_token??VITE_SUPABASE_ANON_KEY;
+    } catch {
+      return {data:null,error:'Authentication service unavailable.',status:503};
+    } finally {clearTimeout(timer)}
+  }
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'Authorization': `Bearer ${token}`,
+    ...(token?{Authorization:`Bearer ${token}`}:{}),
     ...options.headers as Record<string, string>,
   };
 
@@ -143,7 +156,7 @@ async function apiFetch<T = unknown>(
           // Response might not be JSON
         }
         
-        const errorMsg = errorData.error || errorData.detail || `HTTP ${response.status}`;
+        const errorMsg = response.status>=500 ? 'Service unavailable.' : typeof errorData.error==='string' ? errorData.error : typeof errorData.detail==='string' ? errorData.detail : `HTTP ${response.status}`;
         
         // Don't retry client errors (except 429)
         if (response.status >= 400 && response.status < 500 && response.status !== 429) {
@@ -163,7 +176,7 @@ async function apiFetch<T = unknown>(
       return { data, error: null, status: response.status };
 
     } catch (error) {
-      lastError = error instanceof Error ? error.message : 'Unknown error';
+      lastError = error instanceof Error && error.message.startsWith('Request timeout') ? 'Request timeout' : 'Service unavailable.';
       
       if (attempt < retries && isRetryable({ message: lastError })) {
         await sleep(retryDelay * (attempt + 1));
@@ -238,6 +251,50 @@ export interface AccountContext {
   reason: string;
 }
 
+export interface LedgerOrder {
+  order_key: string;
+  market: string;
+  contract_type: string;
+  direction: string;
+  order_state: 'requested' | 'submitted' | 'open' | 'settled' | 'rejected' | 'expired' | 'reconciliation_required';
+  requested_stake: number;
+  quoted_stake: number;
+  accepted_stake: number | null;
+  potential_payout: number;
+  actual_payout: number | null;
+  profit: number | null;
+  contract_id: string | null;
+  requested_at: string;
+  submitted_at: string | null;
+  opened_at: string | null;
+  settled_at: string | null;
+}
+export interface LedgerSnapshot {
+  account_id: string;
+  environment: 'demo' | 'real';
+  currency: string;
+  revision: number;
+  scope: 'recorded_orders_only';
+  broker_history_certified: false;
+  total_orders: number;
+  settled_orders: number;
+  recorded_realized_pnl: number | null;
+  known_open_exposure: number | null;
+  unresolved_submissions: number;
+  orders: LedgerOrder[];
+}
+
+async function accountOrders(accountId: string): Promise<ApiResponse<LedgerSnapshot>> {
+  if (!API_BASE && import.meta.env.PROD) return { data:null, error:'Trading backend is not configured.',status:503 };
+  const result = await apiFetch<LedgerSnapshot>(`${API_BASE}/api/account-context/orders?account_id=${encodeURIComponent(accountId)}`, { cache:'no-store' }, { retries:0 });
+  const data = result.data;
+  if (data && (data.account_id !== accountId || data.scope !== 'recorded_orders_only' ||
+      data.broker_history_certified !== false || !Array.isArray(data.orders) || !Number.isSafeInteger(data.revision))) {
+    return { data:null, error:'Order ledger returned an unverified account context.',status:502 };
+  }
+  return result;
+}
+
 async function accountContextRequest(path = '', body?: Record<string, unknown>): Promise<ApiResponse<AccountContext>> {
   if (!API_BASE && import.meta.env.PROD) return { data: null, error: 'Trading backend is not configured.', status: 503 };
   const result = await apiFetch<AccountContext>(`${API_BASE}/api/account-context${path}`, body ? { method: 'POST', body: JSON.stringify(body), cache: 'no-store' } : { cache: 'no-store' }, { retries: 0 });
@@ -253,6 +310,7 @@ async function accountContextRequest(path = '', body?: Record<string, unknown>):
 export const api = {
   accountContext: {
     get: () => accountContextRequest(),
+    orders: accountOrders,
     discover: (token: string) => accountContextRequest('/discover', { token }),
     select: (accountId: string) => accountContextRequest('/select', { account_id: accountId }),
     disconnect: () => accountContextRequest('/disconnect', {}),
@@ -313,43 +371,6 @@ export const api = {
     }>(`${API_BASE}/api/signals`),
     getPatterns: () => apiFetch<Record<string, unknown>>(`${API_BASE}/api/patterns`),
   },
-  userJournal: {
-    recordExecution: async (entry: {
-      contractId: string;
-      symbol: string;
-      contractType: string;
-      direction: string;
-      entryPrice: number;
-      entryDigit: number;
-      amount: number;
-      confidence: number;
-    }) => {
-      const { data: { user } } = await supabase.auth.getUser();
-      if (!user) return { data: null, error: 'Authentication required', status: 401 };
-      const { data, error } = await supabase.from('trade_journal').insert({
-        user_id: user.id,
-        contract_id: entry.contractId,
-        timestamp: new Date().toISOString(),
-        symbol: entry.symbol,
-        contract_type: entry.contractType,
-        entry_price: entry.entryPrice,
-        entry_digit: entry.entryDigit,
-        amount: entry.amount,
-        confidence: entry.confidence,
-        regime: 'UNKNOWN',
-        entry_conditions: ['AI approval gate'],
-        exit_conditions: [],
-        profit: null,
-        pnl: null,
-        drawdown_impact: 0,
-        running_balance: 0,
-        peak_balance: 0,
-        notes: `Submitted ${entry.direction} through SmartPip execution gate`,
-      }).select('id').single();
-      return { data, error: error?.message ?? null, status: error ? 400 : 201 };
-    },
-  },
-
   // Plugin API (v2)
   plugins: {
     list: () => v2Fetch('/plugins/'),

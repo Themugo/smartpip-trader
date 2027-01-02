@@ -12,6 +12,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from dashboard import get_dashboard_html
 from ai_core.trade_approval import TradeApprover
 from utils import RateLimiter
+from database.supabase_manager import SupabaseManager
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,7 @@ class TradeRequest(BaseModel):
 def setup_routes(app: FastAPI, trading_system):
     rate_limiter = RateLimiter(max_requests=100, window_seconds=60)
     trade_approver = TradeApprover()
+    account_storage = SupabaseManager()
 
     def get_client_identifier(request: Request) -> str:
         if os.getenv("TRUST_PROXY_HEADERS", "false").lower() in {"1", "true", "yes", "on"}:
@@ -49,13 +51,29 @@ def setup_routes(app: FastAPI, trading_system):
         _check_rate(request)
         return JSONResponse(trading_system.get_full_state())
 
-    @app.get("/api/health", tags=["System"], summary="Health check")
+    @app.get("/api/health", tags=["System"], summary="Process liveness")
     async def health():
         return JSONResponse({"status": "ok", "timestamp": datetime.now().astimezone().isoformat(), "version": "4.0.0",
             "scope": "process_liveness", "execution_allowed": False,
-            "market_data_fresh": bool(getattr(trading_system, "_last_tick_epoch", 0) and
-                time.time() - trading_system._last_tick_epoch <= trading_system.settings.decision_ttl_seconds),
-            "broker_account_certification": "not_certified"})
+            "market_data_fresh": trading_system.market_data_fresh(),
+            "broker_account_certification": "not_certified"}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/readiness", tags=["System"], summary="Operational readiness (not liveness)")
+    async def readiness(request: Request):
+        _check_rate(request)
+        task = getattr(app.state, "market_runtime_task", None)
+        checks = {
+            "market_runtime": "running" if task is not None and not task.done() else "unavailable",
+            "market_data": "fresh" if trading_system.market_data_fresh() else "unavailable_or_stale",
+            "account_database": await account_storage.readiness(),
+            "auth_configuration": "configured_not_certified" if os.getenv("SUPABASE_URL") and os.getenv("SUPABASE_ANON_KEY") else "unconfigured",
+            "broker_sessions": "not_certified",
+            "execution_worker": "locked",
+            "order_reconciliation": "not_certified",
+        }
+        # Candidate policy locks execution independently of reachability.
+        return JSONResponse({"status": "not_ready", "scope": "trading_readiness", "execution_allowed": False,
+                             "checks": checks}, status_code=503, headers={"Cache-Control": "no-store"})
 
     # ── Trading controls ───────────────────────────────────────────────────
 
@@ -120,6 +138,12 @@ def setup_routes(app: FastAPI, trading_system):
         if not analysis:
             return JSONResponse({"signals": [], "consensus": None})
 
+        if not trading_system.market_data_fresh():
+            return JSONResponse({"timestamp": datetime.now().astimezone().isoformat(),
+                "symbol": trading_system.market.get_current_market(), "last_tick_epoch": trading_system._last_tick_epoch,
+                "expires_at_epoch": 0, "confidence_definition": "uncertified model score, not a probability of profit",
+                "execution_qualified": False, "consensus": None, "signals": [], "reason": "Market data unavailable or stale"},
+                headers={"Cache-Control": "no-store"})
         best = analysis.get_best_prediction()
         signals = analysis.get_trade_signals()
         weights = analysis.get_analyzer_weights()
@@ -304,7 +328,7 @@ def setup_routes(app: FastAPI, trading_system):
             min_probability=trading_system.settings.min_confidence / 100.0,
             risk_score=getattr(trading_system.risk_manager, "get_risk_score", lambda: 0.0)(),
             model_ready=True,
-            market_data_fresh=(time.time() - trading_system._last_tick_epoch) <= trading_system.settings.decision_ttl_seconds,
+            market_data_fresh=trading_system.market_data_fresh(),
         )
         if not approval.approved:
             raise HTTPException(status_code=409, detail="Trade blocked: " + "; ".join(approval.reasons))

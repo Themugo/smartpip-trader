@@ -106,7 +106,7 @@ Deno.serve(async (req: Request) => {
 
     // GET /trading-api/trades
     if (req.method === "GET" && route === "trades") {
-      const data = await supabaseQuery(url, key, "trades?order=entry_time.desc&limit=100", "GET");
+      const data = await supabaseQuery(url, key, "trades?owner_id=is.null&order=entry_time.desc&limit=100", "GET");
       return new Response(JSON.stringify(data), {
         status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" }
       });

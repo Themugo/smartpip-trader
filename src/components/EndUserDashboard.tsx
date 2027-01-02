@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import { Activity, ArrowDownRight, ArrowUpRight, ChevronRight, LockKeyhole, RefreshCw, Search, ShieldAlert, WifiOff } from 'lucide-react';
-import { api, type AccountContext, type VerifiedAccount, type RiskPreferences } from '../lib/api';
-import type { TickData } from '../hooks/useDerivTicks';
+import { api, type AccountContext, type VerifiedAccount, type RiskPreferences, type LedgerSnapshot } from '../lib/api';
+import type { TickData, MarketTickMap } from '../hooks/useDerivTicks';
 import type { EndUserView } from './EndUserShell';
 import type { User } from '../lib/supabase';
 
-import { markets, marketLabel, observedCandles, type FeedState } from "../lib/marketPresentation";
+import { markets, marketLabel, marketPrice, feedState, observedCandles, type FeedState } from "../lib/marketPresentation";
 
 function Panel({title,action,children,className=''}:{title:string;action?:ReactNode;children:ReactNode;className?:string}) {
   return <section className={`panel ${className}`}><div className="panel-heading"><h2>{title}</h2>{action}</div>{children}</section>;
@@ -27,7 +27,7 @@ function MarketChart({ticks,feed,reconnect}:{ticks:TickData;feed:FeedState;recon
   const left=12,right=590,top=15,bottom=260;
   const x=(i:number,n:number)=>left+i/Math.max(1,n-1)*(right-left);
   const y=(p:number)=>bottom-(p-low)/(high-low)*(bottom-top);
-  const price=(p:number)=>p.toFixed(ticks.precision??4);
+  const price=(p:number)=>ticks.precision===undefined?String(Number(p.toPrecision(10))):p.toFixed(ticks.precision);
   const change=values.length>1?values[values.length-1]-values[0]:null;
   const positive=change!==null&&change>=0;
   const hoverTick=hover!==null?sample[hover]:undefined;
@@ -60,11 +60,11 @@ function DigitFlow({ticks}:{ticks:TickData}) {
     <p className="muted panel-note">Observed frequencies are descriptive, not a prediction of the next tick.</p>
   </Panel>;
 }
-function Watchlist({ticks,feed,select}:{ticks:TickData;feed:FeedState;select:(s:string)=>void}) {
+function Watchlist({ticks,marketData,now,select}:{ticks:TickData;marketData:MarketTickMap;now:number;select:(s:string)=>void}) {
   const [query,setQuery]=useState('');
   return <Panel title="Markets" className="watchlist"><div className="search-wrap"><Search size={15}/><input aria-label="Search market" value={query} placeholder="Search markets" onChange={e=>setQuery(e.target.value)}/></div>
     <div className="watch-label">Synthetic indices</div><label className="mobile-market-picker"><span>Selected market</span><select aria-label="Selected market" value={ticks.symbol} onChange={e=>select(e.target.value)}>{markets.map(([s,n])=><option key={s} value={s}>{n}</option>)}</select></label>
-    {markets.filter(([s,n])=>(s+' '+n).toLowerCase().includes(query.toLowerCase())).map(([s,n])=><button key={s} className={`watch-row ${ticks.symbol===s?'selected':''}`} onClick={()=>select(s)} aria-pressed={ticks.symbol===s}><div><b>{n}</b><small>{s}</small></div><div className="watch-price">{ticks.symbol===s&&ticks.tickCount?ticks.price.toFixed(ticks.precision??4):'—'}<small>{ticks.symbol===s?feed:'Select'}</small></div></button>)}
+    {markets.filter(([s,n])=>(s+' '+n).toLowerCase().includes(query.toLowerCase())).map(([s,n])=><button key={s} className={`watch-row ${ticks.symbol===s?'selected':''}`} onClick={()=>select(s)} aria-pressed={ticks.symbol===s}><div><b>{n}</b><small>{s}</small></div><div className="watch-price">{marketData[s]?marketPrice(marketData[s]):'—'}<small>{marketData[s]?feedState(marketData[s],now):'Waiting'}</small></div></button>)}
   </Panel>;
 }
 
@@ -102,12 +102,45 @@ export function RiskControls({account,risk,busy,onSave}:{account:VerifiedAccount
   </Panel>;
 }
 
+function AccountPortfolio({account, revision, onAccounts}:{account:VerifiedAccount;revision:number;onAccounts:()=>void}) {
+  const [snapshot,setSnapshot]=useState<LedgerSnapshot|null>(null);
+  const [error,setError]=useState<string|null>(null);
+  const [loading,setLoading]=useState(true);
+  const [refresh,setRefresh]=useState(0);
+  useEffect(()=>{
+    let active=true;
+    const load=async()=>{
+      try {
+        const response=await api.accountContext.orders(account.account_id);
+        if(!active)return;
+        const data=response.data;
+        if(!data || data.account_id!==account.account_id || data.environment!==account.account_type ||
+          data.currency!==account.currency || data.revision!==revision) {
+          setSnapshot(null);setError(response.error??'Account changed; refresh account selection.');
+        } else {setSnapshot(data);setError(null)}
+      } catch {if(active){setSnapshot(null);setError('Order ledger unavailable.')}}
+      finally {if(active)setLoading(false)}
+    };
+    void load();const timer=window.setInterval(()=>void load(),20000);
+    return()=>{active=false;window.clearInterval(timer)};
+  },[account.account_id,account.account_type,account.currency,revision,refresh]);
+  const money=(value:number|null|undefined)=>value==null||!Number.isFinite(value)?'—':`${account.currency} ${value.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})}`;
+  return <div className="workspace"><div className="workspace-title"><div><h1>Portfolio</h1><p>{account.account_type.toUpperCase()} · {account.account_id} · {account.currency}</p></div><button className="secondary-button" onClick={onAccounts}>Account selection</button></div>
+    <div className="metric-strip"><div><small>Verified balance snapshot</small><b><AccountBalance account={account}/></b></div><div><small>Recorded realized P&amp;L</small><b className={(snapshot?.recorded_realized_pnl??0)<0?'negative-text':(snapshot?.recorded_realized_pnl??0)>0?'positive-text':''}>{money(snapshot?.recorded_realized_pnl)}</b></div><div><small>Known open exposure</small><b>{money(snapshot?.known_open_exposure)}</b></div><div><small>Unresolved submissions</small><b>{snapshot?.unresolved_submissions??'—'}</b></div></div>
+    <Panel title="Order and settlement history" action={<button className="icon-button" aria-label="Refresh order ledger" onClick={()=>{setLoading(true);setRefresh(n=>n+1)}}><RefreshCw size={16}/></button>}>
+      <div className="panel-body"><p className="muted">SmartPip recorded orders only. Full broker history is not certified; research and paper records are excluded.</p>
+      {loading&&!snapshot?<p role="status">Checking recorded orders…</p>:error?<p role="alert" className="warning-text">{error}</p>:!snapshot?.orders.length?<div className="chart-empty"><Activity size={25}/><b>No recorded orders for this account</b><span>External broker history is not represented here.</span></div>:<>
+      <p className="muted">Showing {snapshot.orders.length} of {snapshot.total_orders} recorded orders</p>
+      <div className="table-wrap"><table><thead><tr><th>Requested</th><th>Market</th><th>Contract</th><th>Status</th><th>Requested stake</th><th>Accepted stake</th><th>Settlement</th><th>P&amp;L</th></tr></thead><tbody>{snapshot.orders.map(order=><tr key={order.order_key}><td>{new Date(order.requested_at).toLocaleString()}</td><td>{marketLabel(order.market)}</td><td>{order.contract_type}</td><td>{order.order_state.replace(/_/g,' ')}</td><td>{money(order.requested_stake)}</td><td>{money(order.accepted_stake)}</td><td>{money(order.actual_payout)}</td><td className={(order.profit??0)<0?'negative-text':(order.profit??0)>0?'positive-text':''}>{money(order.profit)}</td></tr>)}</tbody></table></div></>}
+      </div></Panel></div>;
+}
+
 interface Props {
-  view:EndUserView;user:User|null;ticks:TickData;feed:FeedState;now:number;account:AccountContext|null;
+  view:EndUserView;user:User|null;ticks:TickData;marketData:MarketTickMap;feed:FeedState;now:number;account:AccountContext|null;
   onSwitchSymbol:(s:string)=>void;onReconnect:()=>void;onAccounts:()=>void;onTrade:()=>void;onSignIn:()=>void;
   onAccountChange:(a:AccountContext|null)=>void;onAccountBusyChange:(a:boolean)=>void;research:ReactNode;accountError:string|null;
 }
-export function EndUserDashboard({view,user,ticks,feed,now,account,onSwitchSymbol,onReconnect,onAccounts,onTrade,onSignIn,onAccountChange,onAccountBusyChange,research,accountError}:Props) {
+export function EndUserDashboard({view,user,ticks,marketData,feed,now,account,onSwitchSymbol,onReconnect,onAccounts,onTrade,onSignIn,onAccountChange,onAccountBusyChange,research,accountError}:Props) {
   const [signal,setSignal]=useState<SignalSnapshot|null>(null);
   const [signalError,setSignalError]=useState<string|null>(null);
   const [token,setToken]=useState('');
@@ -131,12 +164,12 @@ export function EndUserDashboard({view,user,ticks,feed,now,account,onSwitchSymbo
   const discover=(e:FormEvent)=>{e.preventDefault();const value=token.trim();setToken('');if(value)void accountAction(()=>api.accountContext.discover(value));};
 
   if(view==='trade') return <div className="trade-layout">
-    <Watchlist ticks={ticks} feed={feed} select={onSwitchSymbol}/>
+    <Watchlist ticks={ticks} marketData={marketData} now={now} select={onSwitchSymbol}/>
     <div className="chart-column"><MarketChart ticks={ticks} feed={feed} reconnect={onReconnect}/><DigitFlow ticks={ticks}/></div>
     <div className="order-column"><Intelligence signal={signal} ticks={ticks} feed={feed} error={signalError} now={now}/><OrderTicket account={selected} onAccounts={onAccounts}/></div>
     <Panel title="Positions & orders" className="positions-panel" action={<span className="muted">{selected?selected.account_type.toUpperCase():'PREVIEW'}</span>}><div className="table-wrap"><table><thead><tr><th>Contract</th><th>Market</th><th>Stake</th><th>Status</th><th>Settlement</th></tr></thead><tbody><tr><td colSpan={5} className="empty-row">No certified broker ledger available for this workspace.</td></tr></tbody></table></div></Panel>
   </div>;
-  if(view==='scanner') return <div className="workspace"><div className="workspace-title"><div><h1>Market scanner</h1><p>Public feed & instrument-matched intelligence</p></div><button className="secondary-button" onClick={onReconnect}><RefreshCw size={15}/>Reconnect feed</button></div><Panel title="Instrument watch" action={<span className="state-pill">READ ONLY</span>}><div className="search-wrap"><Search size={16}/><input aria-label="Filter scanner" placeholder="Filter instruments" value={scannerQuery} onChange={e=>setScannerQuery(e.target.value)}/></div><div className="table-wrap"><table><thead><tr><th>Instrument</th><th>Price</th><th>Market data</th><th>Qualification</th><th/></tr></thead><tbody>{markets.filter(([s,n])=>(s+' '+n).toLowerCase().includes(scannerQuery.toLowerCase())).map(([s,n])=><tr key={s}><td><b>{n}</b><small>{s}</small></td><td className="number">{s===ticks.symbol&&ticks.tickCount?ticks.price.toFixed(ticks.precision??4):'—'}</td><td>{s===ticks.symbol?feed:'Not subscribed'}</td><td className="warning-text">Not certified</td><td><button className="secondary-button" onClick={()=>{onSwitchSymbol(s);onTrade()}}>Open chart <ChevronRight size={14}/></button></td></tr>)}</tbody></table></div></Panel><Intelligence signal={signal} ticks={ticks} feed={feed} error={signalError} now={now}/></div>;
+  if(view==='scanner') return <div className="workspace"><div className="workspace-title"><div><h1>Market scanner</h1><p>Configured synthetic indices · live public ticks and instrument-matched intelligence</p></div><button className="secondary-button" onClick={onReconnect}><RefreshCw size={15}/>Reconnect feed</button></div><Panel title="Instrument watch" action={<span className="state-pill">READ ONLY</span>}><div className="search-wrap"><Search size={16}/><input aria-label="Filter scanner" placeholder="Filter instruments" value={scannerQuery} onChange={e=>setScannerQuery(e.target.value)}/></div><div className="table-wrap"><table><thead><tr><th>Instrument</th><th>Price</th><th>Market data</th><th>Qualification</th><th/></tr></thead><tbody>{markets.filter(([s,n])=>(s+' '+n).toLowerCase().includes(scannerQuery.toLowerCase())).map(([s,n])=><tr key={s}><td><b>{n}</b><small>{s}</small></td><td className="number">{marketData[s]?marketPrice(marketData[s]):'—'}</td><td>{marketData[s]?.error?'Unavailable':marketData[s]?feedState(marketData[s],now):'Waiting'}</td><td className="warning-text">Not certified</td><td><button className="secondary-button" onClick={()=>{onSwitchSymbol(s);onTrade()}}>Open chart <ChevronRight size={14}/></button></td></tr>)}</tbody></table></div></Panel><Intelligence signal={signal} ticks={ticks} feed={feed} error={signalError} now={now}/></div>;
   if(view==='automation') return <div className="workspace">
     <div className="workspace-title"><div><h1>Automation</h1><p>Operations and execution eligibility</p></div><span className="state-pill">{account?.automation_state?.replace(/_/g,' ')||'UNAVAILABLE'}</span></div>
     {(error||accountError)&&<p role="alert" className="warning-text">{error||accountError}</p>}
@@ -153,6 +186,7 @@ export function EndUserDashboard({view,user,ticks,feed,now,account,onSwitchSymbo
     </div></Panel>
     {selected&&account?<RiskControls key={`${selected.account_id}:${account.revision}`} account={selected} risk={account.risk} busy={busy} onSave={risk=>void accountAction(()=>api.accountContext.saveRisk(selected.account_id,risk))}/>:<Panel title="Account risk preferences"><div className="panel-body"><p className="muted">Verify and select a Deriv account to manage its own risk preferences.</p><button className="secondary-button" onClick={onAccounts}>Manage accounts</button></div></Panel>}
     </div><Intelligence signal={signal} ticks={ticks} feed={feed} error={signalError} now={now}/></div>;
+  if(view==='portfolio'&&selected&&account) return <AccountPortfolio key={`${selected.account_id}:${account.revision}`} account={selected} revision={account.revision} onAccounts={onAccounts}/>;
   if(view==='portfolio') return <div className="workspace"><div className="workspace-title"><div><h1>Portfolio</h1><p>{selected?selected.account_type.toUpperCase()+' · '+selected.currency:'No verified account selected'}</p></div><button className="secondary-button" onClick={onAccounts}>Account selection</button></div><div className="metric-strip"><div><small>Verified balance snapshot</small><b><AccountBalance account={selected}/></b></div><div><small>Realized P&amp;L</small><b>—</b></div><div><small>Open exposure</small><b>—</b></div><div><small>Drawdown</small><b>—</b></div></div><Panel title="Account performance"><div className="chart-empty"><Activity size={28}/><b>Reconciled broker history unavailable</b><span>Legacy journal and paper results will not be aggregated as real trading performance.</span></div></Panel></div>;
   if(view==='research') return <div className="workspace"><div className="workspace-title"><div><h1>Research</h1><p>Experimental analysis, evidence and historical research</p></div></div>{user?research:<Panel title="Private research"><div className="panel-body"><p>Sign in to access account-scoped research records.</p><button className="primary-button" onClick={onSignIn}>Sign in</button></div></Panel>}</div>;
   return <div className="workspace"><div className="workspace-title"><div><h1>Settings</h1><p>Broker account verification and profile</p></div></div><div className="two-panel"><Panel title="SmartPip account"><div className="panel-body"><dl className="definition-list"><div><dt>Profile</dt><dd>{user?.email??'Signed out'}</dd></div><div><dt>Environment</dt><dd>{selected?selected.account_type.toUpperCase()+' preview':'Public preview'}</dd></div><div><dt>Session</dt><dd>Read only</dd></div></dl>{!user&&<button className="primary-button" onClick={onSignIn}>Sign in to verify accounts</button>}</div></Panel><Panel title="Deriv accounts"><div className="panel-body">

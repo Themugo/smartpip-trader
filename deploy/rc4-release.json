@@ -1,0 +1,13 @@
+{
+  "milestone": "RC4",
+  "scope": "public-preview",
+  "gates": {
+    "authorized_backend_and_database": false,
+    "staging_account_and_rls_certification": false,
+    "secure_broker_sessions_and_environment_isolation": false,
+    "durable_authorization_and_reconciliation": false,
+    "server_worker_and_emergency_stop_certification": false,
+    "complete_authenticated_workspace_certification": false,
+    "production_readiness_and_deployment_approval": false
+  }
+}

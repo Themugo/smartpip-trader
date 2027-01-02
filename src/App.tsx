@@ -29,7 +29,7 @@ function Terminal({auth}:{auth:ReturnType<typeof useAuth>}) {
   const latestRevision=useRef(-1);
   const accountMutation=useRef(false);
   const [now,setNow]=useState(Date.now());
-  const {tickData,switchSymbol,reconnect}=useDerivTicks('R_100');
+  const {tickData,marketData,switchSymbol,reconnect}=useDerivTicks('R_100');
   useEffect(()=>{const timer=window.setInterval(()=>setNow(Date.now()),1000);return()=>window.clearInterval(timer)},[]);
   useEffect(()=>{if(!auth.loading)return;const timer=window.setTimeout(()=>setAuthWaitEnded(true),8000);return()=>window.clearTimeout(timer)},[auth.loading]);
   const setAccountContext=useCallback((next:AccountContext|null)=>{
@@ -71,7 +71,7 @@ function Terminal({auth}:{auth:ReturnType<typeof useAuth>}) {
     feed={feedState(tickData,now)} account={activeAccount}>
     {auth.loading&&!authWaitEnded&&<div role="status" className="connection-notice">Checking SmartPip session · Public market preview remains available</div>}
     {showAuth&&!auth.user&&<AuthModal onSignIn={auth.signIn} onSignUp={auth.signUp} onResetPassword={auth.resetPassword} onClose={()=>setShowAuth(false)}/>}
-    <EndUserDashboard view={view} user={auth.user} ticks={tickData} feed={feedState(tickData,now)} now={now} account={activeAccount}
+    <EndUserDashboard view={view} user={auth.user} ticks={tickData} marketData={marketData} feed={feedState(tickData,now)} now={now} account={activeAccount}
       accountError={accountError} onAccountChange={setAccountContext} onAccountBusyChange={setAccountBusy} onSwitchSymbol={switchSymbol} onReconnect={reconnect}
       onAccounts={()=>setView('settings')} onTrade={()=>setView('trade')} onSignIn={openAuth}
       research={auth.user&&view==='research'?<TabContent tickData={tickData}/>:null}/>

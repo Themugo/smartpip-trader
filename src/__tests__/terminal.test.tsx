@@ -2,8 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { EndUserShell } from '../components/EndUserShell';
 import { RiskControls } from '../components/EndUserDashboard';
-import { feedState, observedCandles } from '../lib/marketPresentation';
-import type { TickData } from '../hooks/useDerivTicks';
+import { feedState, observedCandles, marketPrice } from '../lib/marketPresentation';
+import { acceptPublicTick, type TickData } from '../hooks/useDerivTicks';
 
 const empty:TickData={price:0,lastDigit:0,digitHistory:[],priceHistory:[],symbol:'R_100',connected:true,authorized:false,error:null,tickCount:0,latencyMs:0};
 describe('terminal',()=>{
@@ -12,6 +12,19 @@ describe('terminal',()=>{
     expect(feedState({...empty,lastTickAt:90000},100000)).toBe('live');
     expect(feedState({...empty,lastTickAt:80000},100000)).toBe('stale');
     expect(feedState({...empty,connected:false,lastTickAt:99000},100000)).toBe('offline');
+  });
+  it('preserves broker precision and rejects malformed, wrong-symbol and out-of-order ticks',()=>{
+    const now=100000;
+    const valid=acceptPublicTick(empty,{symbol:'R_100',quote:100.12,epoch:99,pip_size:3},now);
+    expect(marketPrice(valid)).toBe('100.120');
+    expect(valid.lastDigitKnown).toBe(true);
+    expect(valid.digitHistory).toEqual([0]);
+    const noPrecision=acceptPublicTick(empty,{symbol:'R_100',quote:100.12,epoch:99},now);
+    expect(noPrecision.lastDigitKnown).toBe(false);
+    expect(noPrecision.digitHistory).toEqual([]);
+    for(const payload of [{symbol:'R_25',quote:3,epoch:100},{symbol:'R_100',quote:3,epoch:103},{symbol:'R_100',quote:3,epoch:98},{symbol:'R_100',quote:true,epoch:100}]){
+      expect(acceptPublicTick(valid,payload,now)).toBe(valid);
+    }
   });
   it('aggregates observed ticks without inventing empty candle intervals',()=>{
     expect(observedCandles([{time:1000,price:9},{time:6000,price:11},{time:9000,price:8},{time:61000,price:15}],15)).toEqual([

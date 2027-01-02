@@ -10,8 +10,10 @@ export type FeedState = 'live' | 'stale' | 'offline' | 'waiting';
 export function feedState(ticks: TickData, now = Date.now()): FeedState {
   if (!ticks.connected) return 'offline';
   if (!ticks.lastTickAt) return 'waiting';
-  return now - ticks.lastTickAt <= 15000 ? 'live' : 'stale';
+  const age=now-ticks.lastTickAt;
+  return age>=-2000 && age<=15000 ? 'live' : 'stale';
 }
+export function marketPrice(ticks:TickData) { return ticks.tickCount ? (ticks.precision===undefined?String(ticks.price):ticks.price.toFixed(ticks.precision)) : '—'; }
 export function marketLabel(symbol: string) { return markets.find(m=>m[0]===symbol)?.[1] ?? symbol; }
 
 type Tick = { time: number; price: number };

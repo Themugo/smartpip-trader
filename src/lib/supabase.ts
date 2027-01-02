@@ -6,7 +6,15 @@ export type { User };
 const supabaseUrl = VITE_SUPABASE_URL;
 const supabaseKey = VITE_SUPABASE_ANON_KEY;
 
-export const supabaseConfigured = Boolean(supabaseUrl && supabaseKey);
+export function validServiceOrigin(value:string, allowLocal=false):boolean {
+  try {
+    const url=new URL(value);
+    const secure=url.protocol==='https:'||(allowLocal&&url.protocol==='http:'&&['localhost','127.0.0.1','[::1]'].includes(url.hostname));
+    return secure&&!url.username&&!url.password&&!url.search&&!url.hash&&url.pathname==='/';
+  } catch {return false}
+}
+
+export const supabaseConfigured = validServiceOrigin(supabaseUrl,import.meta.env.DEV) && Boolean(supabaseKey.trim());
 
 // Real client with sensible auth defaults
 export const supabase: SupabaseClient = supabaseConfigured

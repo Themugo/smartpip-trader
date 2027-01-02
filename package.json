@@ -6,7 +6,7 @@
   "description": "AI-powered trading platform with institutional-grade risk management",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "node scripts/release-guard.mjs && vite build && node scripts/release-guard.mjs --write-manifest",
     "lint": "eslint .",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.app.json",
