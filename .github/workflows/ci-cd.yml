@@ -126,6 +126,15 @@ jobs:
           done
           psql -v ON_ERROR_STOP=1 -f qa/rc4-db-assertions.sql
           bash qa/rc4-db-session-race.sh
+      - name: Certify atomic fresh staging bootstrap (no historical anonymous policies)
+        run: |
+          set -euo pipefail
+          createdb smartpip_rc4_fresh
+          export PGDATABASE=smartpip_rc4_fresh
+          # Cluster-wide fixture roles already exist; create the schema/default grants in the new DB.
+          sed '/^CREATE ROLE /d' qa/rc4-db-bootstrap.sql | psql -v ON_ERROR_STOP=1
+          python3 scripts/prepare_rc4_staging_bootstrap.py | psql -v ON_ERROR_STOP=1
+          psql -v ON_ERROR_STOP=1 -f qa/rc4-db-assertions.sql
 
   build:
     needs: [frontend, backend, database]
@@ -159,7 +168,7 @@ jobs:
         run: |
           set -euo pipefail
           docker run --network none -d --name smartpip-rc4-smoke \
-            -e ENVIRONMENT=testing -e TESTING=true -e LIVE_TRADING_ENABLED=false \
+            -e ENVIRONMENT=staging -e SANITIZATION_SECRET_KEY=ci-isolated-nonsecret-fixture-only -e LIVE_TRADING_ENABLED=false \
             -e DERIV_API_TOKEN= -e DERIV_ACCOUNT_ID= -e DERIV_DEMO_ONLY=true smartpip-rc4:ci
           cleanup() {
             status=$?

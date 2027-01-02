@@ -1,4 +1,14 @@
 -- Disposable DB assertions; run all numbered repository migrations first.
+-- Auth onboarding functions must remain trigger-only, not callable client RPCs.
+DO $$
+BEGIN
+  IF has_function_privilege('anon','public.handle_new_user_profile()','EXECUTE')
+    OR has_function_privilege('authenticated','public.handle_new_user_profile()','EXECUTE')
+    OR has_function_privilege('anon','public.handle_new_user_trading_settings()','EXECUTE')
+    OR has_function_privilege('authenticated','public.handle_new_user_trading_settings()','EXECUTE') THEN
+    RAISE EXCEPTION 'Authentication trigger RPC exposed';
+  END IF;
+END $$;
 INSERT INTO auth.users(id) VALUES
   ('10000000-0000-0000-0000-000000000001'),
   ('10000000-0000-0000-0000-000000000002');
