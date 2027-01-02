@@ -6,7 +6,7 @@
   "description": "AI-powered trading platform with institutional-grade risk management",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "node scripts/release-guard.mjs && vite build && node scripts/release-guard.mjs --write-manifest",
     "lint": "eslint .",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.app.json",
@@ -35,6 +35,7 @@
     "eslint-plugin-react-refresh": "^0.4.11",
     "globals": "^15.9.0",
     "jsdom": "^29.1.1",
+    "playwright": "1.62.1",
     "postcss": "^8.4.35",
     "tailwindcss": "^3.4.1",
     "tailwindcss-animate": "^1.0.7",

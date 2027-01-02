@@ -6,7 +6,7 @@ Generate strategies from natural language descriptions.
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from strategy_studio.builder import StrategyGraph, StrategyBlock, BlockType, BlockCategory, VisualBuilder, Port

@@ -7,7 +7,7 @@ import asyncio
 import random
 import time
 from typing import Dict, Any, List, Optional, Callable
-from datetime import datetime
+from datetime import datetime, timezone
 import logging
 from monitoring.opentelemetry_config import trading_metrics
 

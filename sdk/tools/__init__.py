@@ -5,6 +5,7 @@ SDK Tools
 Developer tools: profilers, analyzers, and utilities.
 """
 
+import ast
 import time
 import cProfile
 import pstats

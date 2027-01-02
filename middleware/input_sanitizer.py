@@ -345,6 +345,10 @@ def create_sanitize_middleware(sanitizer: InputSanitizer):
     """Create FastAPI middleware for input sanitization"""
     
     async def middleware(request: Request, call_next):
+        # Account discovery validates a SecretStr in its own strict schema.
+        # Do not transform or echo an opaque broker credential.
+        if request.url.path.rstrip("/") in {"/api/account-context/discover", "/api/account-context/session"}:
+            return await call_next(request)
         # Only sanitize POST, PUT, PATCH requests
         if request.method in ["POST", "PUT", "PATCH"]:
             try:
@@ -360,7 +364,7 @@ def create_sanitize_middleware(sanitizer: InputSanitizer):
             except ValueError as e:
                 return JSONResponse(
                     status_code=400,
-                    content={"error": "Malicious input detected", "detail": str(e)}
+                    content={"error": "Invalid input"}
                 )
             except Exception:
                 # If sanitization fails, continue with original body

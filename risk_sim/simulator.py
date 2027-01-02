@@ -7,7 +7,7 @@ Pre-deployment validation and stress testing.
 import logging
 import random
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
 from collections import deque

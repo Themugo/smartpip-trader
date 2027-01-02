@@ -30,7 +30,7 @@ class CacheManager:
         """Generate cache key from data"""
         # Create a deterministic hash of the data
         data_str = json.dumps(data, sort_keys=True)
-        return hashlib.md5(data_str.encode()).hexdigest()
+        return hashlib.sha256(data_str.encode()).hexdigest()
     
     def get(self, data: Dict[str, Any]) -> Optional[Any]:
         """

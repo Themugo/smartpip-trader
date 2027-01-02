@@ -2,230 +2,221 @@ name: CI/CD Pipeline
 
 on:
   push:
-    branches: 
-      - main
-      - develop
-      - 'release/**'
+    branches: [main, develop, 'release/**', 'rc4/**']
   pull_request:
-    branches: 
-      - main
-      - develop
+    branches: [main, develop]
   workflow_dispatch:
-    inputs:
-      environment:
-        description: 'Deployment environment'
-        required: true
-        default: 'production'
-        type: choice
-        options:
-          - production
-          - staging
-          - review
 
-env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.actor }}/smartpip-trader
-  IMAGE_TAG: ${{ github.sha }}
-  VERCEL_ORG_ID: team_XhmiqhpCm1TteJizrxloVEwJ
-  VERCEL_PROJECT_ID: prj_0b59XPiMaZ3fLgfWoip1ZwybESXc
+permissions:
+  contents: read
+
+concurrency:
+  group: smartpip-trader-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  test:
+  frontend:
     runs-on: ubuntu-latest
-    if: github.event_name != 'workflow_dispatch'
-    
-    strategy:
-      matrix:
-        python-version: [3.11]
-    
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-    
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
-      with:
-        python-version: ${{ matrix.python-version }}
-    
-    - name: Cache pip dependencies
-      uses: actions/cache@v4
-      with:
-        path: ~/.cache/pip
-        key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
-        restore-keys: |
-          ${{ runner.os }}-pip-
-    
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install -r requirements.txt
-        pip install pytest pytest-asyncio pytest-cov || true
-    
-    - name: Run linting
-      run: |
-        pip install flake8 || true
-        flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics || true
-        flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics || true
-    
-    - name: Run unit tests
-      run: |
-        pytest tests/ -v --tb=short --cov=. --cov-report=xml --cov-report=html || echo "Tests failed but continuing..."
-    
-    - name: Run integration tests
-      run: |
-        pytest tests/test_integration.py -v --tb=short || true
-      env:
-        DERIV_API_TOKEN: ${{ secrets.DERIV_API_TOKEN }}
-    
-    - name: Upload coverage to Codecov
-      uses: codecov/codecov-action@v4
-      with:
-        file: ./coverage.xml
-        flags: unittests
-        name: codecov-umbrella
-        fail_ci_if_error: false
-    
-    - name: Security scan
-      run: |
-        pip install bandit
-        bandit -r . -f json -o security-report.json || true
-    
-    - name: Upload security report
-      uses: actions/upload-artifact@v4
-      with:
-        name: security-report
-        path: security-report.json
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: node qa/test-release-guard.mjs
+      - name: Enforce production eligibility
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        env:
+          SMARTPIP_REQUIRE_PRODUCTION_RELEASE: 'true'
+          VITE_API_URL: ${{ vars.SMARTPIP_API_ORIGIN }}
+          VITE_SUPABASE_URL: ${{ vars.SMARTPIP_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.SMARTPIP_SUPABASE_PUBLISHABLE_KEY }}
+        run: node scripts/release-guard.mjs
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run test:run
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - name: Browser viewport checks (non-executing fixtures)
+        run: |
+          npm run preview -- --host 127.0.0.1 --port 4173 &
+          preview_pid=$!
+          trap 'kill "$preview_pid"' EXIT
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:4173/ >/dev/null; then break; fi
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:4173/ >/dev/null
+          node qa/rc4-browser.cjs
+      - name: Authenticated workspace checks (non-executing fixtures)
+        env:
+          VITE_SUPABASE_URL: https://rc4-fixture.supabase.co
+          VITE_SUPABASE_ANON_KEY: fixture-only
+          VITE_API_URL: https://rc4-api.invalid
+        run: |
+          npm run dev -- --host 127.0.0.1 --port 4174 &
+          fixture_pid=$!
+          trap 'kill "$fixture_pid"' EXIT
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:4174/ >/dev/null; then break; fi
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:4174/ >/dev/null
+          node qa/rc4-authenticated-browser.cjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rc4-browser-evidence
+          path: artifacts/rc4-browser/
+
+  backend:
+    runs-on: ubuntu-latest
+    env:
+      TESTING: 'true'
+      ENVIRONMENT: testing
+      LIVE_TRADING_ENABLED: 'false'
+      DERIV_DEMO_ONLY: 'true'
+      DERIV_API_TOKEN: ''
+      DERIV_ACCOUNT_ID: ''
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: python -m pip install -r requirements.txt flake8
+      - run: flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics --exclude=.git,node_modules
+      - run: python -m pytest tests/ -q --tb=short
+      - run: bandit -r . -x ./tests,./node_modules,./.git -ll -ii
+
+  database:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: smartpip_rc4_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: isolated-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d smartpip_rc4_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: '5432'
+      PGDATABASE: smartpip_rc4_test
+      PGUSER: postgres
+      PGPASSWORD: isolated-ci-only
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Certify migrations and role isolation on disposable PostgreSQL
+        run: |
+          psql -v ON_ERROR_STOP=1 -f qa/rc4-db-bootstrap.sql
+          for migration in supabase/migrations/*.sql; do
+            psql -v ON_ERROR_STOP=1 -f "$migration"
+          done
+          psql -v ON_ERROR_STOP=1 -f qa/rc4-db-assertions.sql
+          bash qa/rc4-db-session-race.sh
+      - name: Certify atomic fresh staging bootstrap (no historical anonymous policies)
+        run: |
+          set -euo pipefail
+          createdb smartpip_rc4_fresh
+          export PGDATABASE=smartpip_rc4_fresh
+          # Cluster-wide fixture roles already exist; create the schema/default grants in the new DB.
+          sed '/^CREATE ROLE /d' qa/rc4-db-bootstrap.sql | psql -v ON_ERROR_STOP=1
+          python3 scripts/prepare_rc4_staging_bootstrap.py | psql -v ON_ERROR_STOP=1
+          psql -v ON_ERROR_STOP=1 -f qa/rc4-db-assertions.sql
 
   build:
-    needs: []
+    needs: [frontend, backend, database]
     runs-on: ubuntu-latest
     permissions:
-      packages: write
       contents: read
-    
+      packages: write
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-    
-    - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v3
-    
-    - name: Login to Container Registry
-      uses: docker/login-action@v3
-      with:
-        registry: ${{ env.REGISTRY }}
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    
-    - name: Extract metadata
-      id: meta
-      uses: docker/metadata-action@v5
-      with:
-        images: |
-          ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-        tags: |
-          type=sha
-          type=ref,event=branch
-          type=raw,value=latest
-    
-    - name: Build and push
-      uses: docker/build-push-action@v6
-      with:
-        context: .
-        file: ./deploy/Dockerfile
-        push: true
-        tags: ${{ steps.meta.outputs.tags }}
-        labels: ${{ steps.meta.outputs.labels }}
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/themugo/smartpip-trader
+          tags: |
+            type=sha,format=long
+            type=raw,value=latest,enable={{is_default_branch}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./deploy/Dockerfile
+          load: true
+          push: false
+          tags: smartpip-rc4:ci
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test actual image with network and credentials disabled
+        run: |
+          set -euo pipefail
+          docker run --network none -d --name smartpip-rc4-smoke \
+            -e ENVIRONMENT=staging -e SANITIZATION_SECRET_KEY=ci-isolated-nonsecret-fixture-only -e LIVE_TRADING_ENABLED=false \
+            -e DERIV_API_TOKEN= -e DERIV_ACCOUNT_ID= -e DERIV_DEMO_ONLY=true smartpip-rc4:ci
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              docker inspect --format 'Container state: {{.State.Status}} exit={{.State.ExitCode}}' smartpip-rc4-smoke
+              docker logs --tail 100 smartpip-rc4-smoke
+            fi
+            docker rm -f smartpip-rc4-smoke >/dev/null
+            exit "$status"
+          }
+          trap cleanup EXIT
+          ready=false
+          for attempt in $(seq 1 90); do
+            test "$(docker inspect --format '{{.State.Running}}' smartpip-rc4-smoke)" = true
+            if docker exec smartpip-rc4-smoke curl --fail --silent http://127.0.0.1:8080/api/health >/dev/null; then ready=true; break; fi
+            sleep 2
+          done
+          test "$ready" = true
+          docker exec smartpip-rc4-smoke python -c 'import json,urllib.request; r=json.load(urllib.request.urlopen("http://127.0.0.1:8080/api/health",timeout=5)); assert r["scope"]=="process_liveness" and r["execution_allowed"] is False'
+          test "$(docker exec smartpip-rc4-smoke curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/readiness)" = 503
+          test "$(docker exec smartpip-rc4-smoke curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8080/api/trade)" = 401
+          test "$(docker exec smartpip-rc4-smoke id -u)" != 0
+          docker exec smartpip-rc4-smoke sh -c 'test ! -d /app/.git && test ! -f /app/.env && test -w "$HOME" && test "$(stat -c %a "$HOME/.smartpip/config.key")" = 600'
+      - name: Login to container registry on main
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish only the smoke-tested image
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            docker tag smartpip-rc4:ci "$tag"
+            docker push "$tag"
+          done <<< "$IMAGE_TAGS"
 
-  deploy-production:
-    needs: build
+  release-evidence:
+    needs: [frontend, backend, database, build]
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    environment:
-      name: production
-      url: https://smartpipsniper.vercel.app
-    
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-    
-    - name: Deployment info
-      run: |
-        echo "============================================"
-        echo "✅ Docker Build: SUCCESS"
-        echo "✅ Docker Push: SUCCESS" 
-        echo "============================================"
-        echo "Image: ghcr.io/Themugo/smartpip-trader:${{ github.sha }}"
-        echo "============================================"
-        echo "📋 Next Steps:"
-        echo "1. Go to https://vercel.com/dashboard"
-        echo "2. Select smartpipsniper project"
-        echo "3. Go to Settings > Deployments"
-        echo "4. Click 'New Deployment' or connect to ghcr.io"
-        echo "5. Pull image: ghcr.io/Themugo/smartpip-trader:${{ github.sha }}"
-        echo "============================================"
-
-  deploy-staging:
-    needs: build
-    runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/develop' && github.event_name == 'push'
-    environment:
-      name: staging
-      url: https://smartpipsniper-git-develop.vercel.app
-    
-    steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-    
-    - name: Deployment info
-      run: |
-        echo "============================================"
-        echo "✅ Docker Build: SUCCESS"
-        echo "✅ Docker Push: SUCCESS" 
-        echo "============================================"
-        echo "Image: ghcr.io/Themugo/smartpip-trader:${{ github.sha }}"
-        echo "============================================"
-
-  deploy-review:
-    needs: build
-    runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
-    environment:
-      name: review
-      url: https://smartpipsniper-git-${{ github.head_ref }}.vercel.app
-    
-    steps:
-    - name: Deployment info
-      run: |
-        echo "============================================"
-        echo "✅ PR Preview Build: SUCCESS"
-        echo "============================================"
-        echo "Image: ghcr.io/Themugo/smartpip-trader:${{ github.sha }}"
-        echo "Branch: ${{ github.head_ref }}"
-        echo "============================================"
-
-
-  security-scan:
-    runs-on: ubuntu-latest
-    needs: []
-    if: always() && github.event_name != 'workflow_dispatch'
-    
-    steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-    
-    - name: Run Trivy vulnerability scanner
-      uses: aquasecurity/trivy-action@master
-      with:
-        scan-type: 'fs'
-        scan-ref: '.'
-        format: 'sarif'
-        output: 'trivy-results.sarif'
-    
-    - name: Upload Trivy results to GitHub Security
-      uses: github/codeql-action/upload-sarif@v3
-      with:
-        sarif_file: 'trivy-results.sarif'
-      continue-on-error: true
+      - name: Record verified build scope (not a deployment)
+        run: |
+          echo 'SmartPip Trader automated checks and container build passed; this is not trading or production certification.'
+          echo 'Vercel Git integration is separate; confirm its production commit and URL independently.'
+          echo 'Expected frontend: https://smartpip-trader.vercel.app/'

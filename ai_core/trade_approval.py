@@ -1,6 +1,7 @@
 """Final trade approval gate shared by API/manual/automated execution."""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List
 
@@ -33,8 +34,22 @@ class TradeApprover:
         market_data_fresh: bool = True,
     ) -> ApprovalResult:
         reasons: List[str] = []
-        p = max(0.0, min(1.0, float(win_probability)))
-        ev = expected_value_per_stake(p, payout, stake)
+        # Clamping unknown/NaN inputs can turn invalid intelligence into a
+        # seemingly valid probability. The authoritative gate must abstain.
+        try:
+            p, payout, stake, min_expected_value, min_probability, risk_score, max_risk_score = (
+                float(value) for value in (win_probability, payout, stake, min_expected_value,
+                                           min_probability, risk_score, max_risk_score)
+            )
+            if not all(math.isfinite(value) for value in (
+                p, payout, stake, min_expected_value, min_probability, risk_score, max_risk_score
+            )) or not 0 <= p <= 1 or not 0 <= min_probability <= 1 or stake <= 0 or payout <= 0 or risk_score < 0 or max_risk_score < 0:
+                raise ValueError("Invalid approval inputs")
+            ev = expected_value_per_stake(p, payout, stake)
+            if not math.isfinite(ev):
+                raise ValueError("Non-finite expected value")
+        except (ValueError, TypeError, OverflowError):
+            return ApprovalResult(approved=False, reasons=["Invalid or missing quantitative inputs"])
         if not model_ready:
             reasons.append("AI model not ready")
         if not market_data_fresh:

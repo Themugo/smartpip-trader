@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { supabase, supabaseConfigured, AUTH_TIMEOUT_MS, type User } from '../lib/supabase';
 
 export interface OnboardingProfile {
@@ -17,16 +17,6 @@ export interface AuthState {
   isOffline: boolean;
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
-  let timer: ReturnType<typeof setTimeout>;
-  return Promise.race([
-    promise,
-    new Promise<T>((resolve) => {
-      timer = setTimeout(() => resolve(fallback), ms);
-    }),
-  ]).finally(() => clearTimeout(timer));
-}
-
 export function useAuth() {
   const [state, setState] = useState<AuthState>({
     user: null,
@@ -36,70 +26,61 @@ export function useAuth() {
     isOffline: false,
   });
 
+  const authEpoch=useRef(0);
+  const signedOut=useRef(false);
   useEffect(() => {
     if (!supabaseConfigured) {
-      setState({ user: null, loading: false, hasCompletedOnboarding: true, authError: null, isOffline: true });
+      setState({user:null,loading:false,hasCompletedOnboarding:true,authError:null,isOffline:true});
       return;
     }
-
-    const params = new URLSearchParams(window.location.search);
-    const showLogin = params.get('login') === '1';
-
-    const resolveOnboarding = async (user: User | null) => {
-      if (!user) return true;
+    let active=true;
+    const initialEpoch=++authEpoch.current;
+    const resolveOnboarding=async(user:User)=>{
       try {
-        const { data, error } = await supabase
-          .from('profiles')
-          .select('onboarding_completed')
-          .eq('id', user.id)
-          .maybeSingle();
-        if (!error && data) return Boolean(data.onboarding_completed);
-      } catch (err) {
-        console.warn('[Auth] profile lookup failed; using local onboarding state:', err);
-      }
-      return localStorage.getItem(`onboarding_completed:${user.id}`) === 'true';
+        const {data,error}=await supabase.from('profiles').select('onboarding_completed').eq('id',user.id).maybeSingle();
+        if(!error&&data)return Boolean(data.onboarding_completed);
+      } catch { /* local onboarding is not authorization */ }
+      return localStorage.getItem(`onboarding_completed:${user.id}`)==='true';
     };
-
-    // getSession with timeout — never hang the app
-    const sessionPromise = supabase.auth.getSession()
-      .then(async ({ data: { session } }) => {
-        const user = session?.user ?? null;
-        const onboarding = await resolveOnboarding(user);
-        setState({ user, loading: false, hasCompletedOnboarding: onboarding, authError: null, isOffline: false });
-        if (showLogin && !user) {
-          // URL state is consumed by the UI as initial login mode.
-        }
-      })
-      .catch((err) => {
-        console.warn('[Auth] getSession failed:', err);
-        setState({ user: null, loading: false, hasCompletedOnboarding: true, authError: 'Could not reach authentication service', isOffline: true });
-      });
-
-    withTimeout(sessionPromise, AUTH_TIMEOUT_MS, undefined).catch(() => {});
-
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      const user = session?.user ?? null;
-      // Keep auth state synchronous here; the profile check happens on the next
-      // render through the dedicated effect below.
-      const onboarding = user ? localStorage.getItem(`onboarding_completed:${user.id}`) === 'true' : true;
-      setState({ user, loading: false, hasCompletedOnboarding: onboarding, authError: null, isOffline: false });
-      if (user) {
-        void resolveOnboarding(user).then((completed) => {
-          setState((prev) => prev.user?.id === user.id ? { ...prev, hasCompletedOnboarding: completed } : prev);
-        });
+    const apply=async(user:User|null,epoch:number)=>{
+      if(!active||epoch!==authEpoch.current||(user&&signedOut.current))return;
+      // Never leave a previous account principal mounted during profile lookup.
+      setState({user,loading:false,hasCompletedOnboarding:user?localStorage.getItem(`onboarding_completed:${user.id}`)==='true':true,authError:null,isOffline:false});
+      if(user){
+        const completed=await resolveOnboarding(user);
+        if(active&&epoch===authEpoch.current)setState(prev=>prev.user?.id===user.id?{...prev,hasCompletedOnboarding:completed}:prev);
       }
+    };
+    const timeout=window.setTimeout(()=>{
+      if(active&&authEpoch.current===initialEpoch){
+        authEpoch.current++;
+        setState({user:null,loading:false,hasCompletedOnboarding:true,authError:'Authentication service unavailable',isOffline:true});
+      }
+    },AUTH_TIMEOUT_MS);
+    void supabase.auth.getSession().then(({data,error})=>{
+      if(error)throw error;
+      if(active&&authEpoch.current===initialEpoch){window.clearTimeout(timeout);void apply(data.session?.user??null,initialEpoch)}
+    }).catch(()=>{
+      if(active&&authEpoch.current===initialEpoch){window.clearTimeout(timeout);setState({user:null,loading:false,hasCompletedOnboarding:true,authError:'Could not reach authentication service',isOffline:true})}
     });
-
-    return () => subscription.unsubscribe();
-  }, []);
+    const {data:{subscription}}=supabase.auth.onAuthStateChange((_event,session)=>{
+      if(session?.user&&signedOut.current)return;
+      const epoch=++authEpoch.current;window.clearTimeout(timeout);
+      // Do not await or call another Supabase auth operation inside its callback.
+      window.setTimeout(()=>{void apply(session?.user??null,epoch)},0);
+    });
+    return()=>{active=false;window.clearTimeout(timeout);subscription.unsubscribe()};
+  },[]);
 
   const signIn = useCallback(async (email: string, password: string) => {
+    signedOut.current=false;
     const { data, error } = await supabase.auth.signInWithPassword({ email, password });
     if (error) throw error;
     return data;
   }, []);
 
   const signUp = useCallback(async (email: string, password: string) => {
+    signedOut.current=false;
     const { data, error } = await supabase.auth.signUp({ email, password });
     if (error) throw error;
     return data;
@@ -113,14 +94,22 @@ export function useAuth() {
   }, []);
 
   const signOut = useCallback(async () => {
+    signedOut.current=true;
+    authEpoch.current++;
+    setState({ user: null, loading: false, hasCompletedOnboarding: true, authError: null, isOffline: false });
     try {
       const { error } = await supabase.auth.signOut();
       if (error) throw error;
-    } catch (err) {
+    } catch {
       // Network error or unreachable — clear local state anyway
-      console.warn('[Auth] signOut failed, clearing local session:', err);
-      localStorage.removeItem('sb-auth-token');
+      console.warn('[Auth] signOut request failed');
+      // Never print authentication exception content or remove other projects' sessions.
+      if (supabaseConfigured) {
+        const key=`sb-${new URL(import.meta.env.VITE_SUPABASE_URL).hostname.split('.')[0]}-auth-token`;
+        localStorage.removeItem(key);
+      }
     } finally {
+      authEpoch.current++;
       setState({ user: null, loading: false, hasCompletedOnboarding: true, authError: null, isOffline: true });
     }
   }, []);
@@ -147,7 +136,7 @@ export function useAuth() {
       if (error) throw error;
     }
     if (state.user) localStorage.setItem(`onboarding_completed:${state.user.id}`, 'true');
-    setState((prev) => ({ ...prev, hasCompletedOnboarding: true }));
+    setState((prev) => prev.user?.id===state.user?.id?{ ...prev, hasCompletedOnboarding: true }:prev);
   }, [state.user]);
 
   const showLoginModal = new URLSearchParams(window.location.search).get('login') === '1';

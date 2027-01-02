@@ -9,6 +9,8 @@ import logging
 import os
 import sqlite3
 import subprocess
+import shlex
+import sys
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -257,9 +259,13 @@ class ContinuousValidationPipeline:
     def _run_unit_tests(self, result: ValidationResult) -> ValidationResult:
         """Run unit tests"""
         try:
+            command = shlex.split(self.config.unit_test_command)
+            # Configuration selects pytest arguments, never arbitrary shell programs.
+            if command[:3] != ["python", "-m", "pytest"]:
+                raise ValueError("Unit test command must invoke python -m pytest")
             proc = subprocess.run(
-                self.config.unit_test_command,
-                shell=True,
+                [sys.executable, "-m", "pytest", *command[3:]],
+                shell=False,
                 capture_output=True,
                 text=True,
                 timeout=self.config.unit_test_timeout
@@ -286,8 +292,8 @@ class ContinuousValidationPipeline:
             return result
         try:
             proc = subprocess.run(
-                "python -m pytest tests/test_integration.py -v --tb=short",
-                shell=True,
+                [sys.executable, "-m", "pytest", "tests/test_integration.py", "-v", "--tb=short"],
+                shell=False,
                 capture_output=True,
                 text=True,
                 timeout=self.config.integration_test_timeout

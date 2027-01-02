@@ -42,7 +42,7 @@ function getVal(name: string): string {
 
 function preview(val: string, secret: boolean): string {
   if (!val) return '<empty>';
-  if (secret) return val.slice(0, 6) + '***';
+  if (secret) return '<redacted>';
   return val.length > 40 ? val.slice(0, 40) + '…' : val;
 }
 

@@ -5,6 +5,15 @@
   "framework": "vite",
   "headers": [
     {
+      "source": "/release-info.json",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-store"
+        }
+      ]
+    },
+    {
       "source": "/assets/(.*)",
       "headers": [
         {
@@ -35,6 +44,8 @@
       ]
     }
   ],
-  "regions": ["iad1"],
+  "regions": [
+    "iad1"
+  ],
   "trailingSlash": false
 }

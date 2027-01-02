@@ -1,3 +1,5 @@
+> Historical compatibility document. See [CANONICAL_RUNTIME.md](CANONICAL_RUNTIME.md) for the current runtime. Do not use the legacy execution path below as a deployment contract.
+
 # SmartPip Trading System - Authoritative Runtime Path
 
 ## Single Authoritative Runtime Path

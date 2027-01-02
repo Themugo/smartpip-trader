@@ -562,12 +562,9 @@ class OrganizationManager:
     @staticmethod
     def _generate_slug(name: str) -> str:
         """Generate URL-safe slug from name"""
-        import hashlib
-        slug = name.lower().replace(" ", "-")
-        slug = "".join(c if c.isalnum() or c in "-_" else "" for c in slug)
-        suffix = hashlib.md5(str(datetime.now(timezone.utc)).encode()).hexdigest()[:6]
-        return f"{slug}-{suffix}"
+        return Organization._generate_slug(name)
     
+
     def get_stats(self, org_id: str) -> Dict[str, Any]:
         """Get organization statistics"""
         org = self._organizations.get(org_id)

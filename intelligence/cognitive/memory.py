@@ -12,6 +12,7 @@ import os
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from uuid import uuid4
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np

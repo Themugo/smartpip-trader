@@ -20,8 +20,8 @@ export class TabErrorBoundary extends Component<Props, State> {
     return { hasError: true, error };
   }
 
-  componentDidCatch(error: Error, errorInfo: ErrorInfo) {
-    console.error(`[SmartPip TabErrorBoundary] ${this.props.tabName} crashed:`, error, errorInfo);
+  componentDidCatch(_error: Error, _errorInfo: ErrorInfo) {
+    console.error("SmartPip research tool error");
   }
 
   render() {
@@ -37,11 +37,6 @@ export class TabErrorBoundary extends Component<Props, State> {
           <p className="text-xs text-slate-400 max-w-sm mx-auto">
             This tab encountered an error but the rest of the app is unaffected. You can try reloading.
           </p>
-          {this.state.error && (
-            <p className="text-[0.65rem] font-mono text-slate-500 bg-slate-950 rounded-lg p-2.5 border border-slate-800 text-left overflow-auto max-h-24">
-              {this.state.error.message}
-            </p>
-          )}
           <button
             onClick={() => this.setState({ hasError: false, error: null })}
             className="px-3 py-1.5 rounded-lg bg-blue-500/15 text-blue-400 text-xs font-medium hover:bg-blue-500/25 transition-colors"

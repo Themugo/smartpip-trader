@@ -41,3 +41,6 @@ htmlcov/
 
 # Internal docs (secret metadata)
 internal-docs/
+
+# Generated certification evidence (retained by CI artifact upload)
+artifacts/rc4-browser/

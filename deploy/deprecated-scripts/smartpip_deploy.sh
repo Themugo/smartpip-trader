@@ -215,7 +215,7 @@ User=www-data
 WorkingDirectory=$DEPLOY_DIR
 Environment="PATH=$DEPLOY_DIR/venv/bin"
 EnvironmentFile=$DEPLOY_DIR/.env
-ExecStart=$DEPLOY_DIR/venv/bin/python main.py
+ExecStart=$DEPLOY_DIR/venv/bin/uvicorn main:app --host 0.0.0.0 --port 8000
 Restart=always
 RestartSec=10
 

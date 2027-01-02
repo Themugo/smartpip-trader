@@ -1,13 +1,9 @@
 """
 Sandbox Executor
 
-Secure execution environment for third-party plugins.
+Compatibility interface for third-party execution. Raw-code execution is disabled until an independently isolated runner is certified.
 """
 
-import subprocess
-import tempfile
-import os
-import json
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
@@ -87,14 +83,12 @@ class ResourceLimit:
 
 class SandboxExecutor:
     """
-    Secure sandbox executor for plugin code.
-    
-    Features:
-    - Process isolation
-    - Resource limits
-    - Network restrictions
-    - Filesystem restrictions
-    - Timeout enforcement
+    Authoritative fail-closed third-party execution boundary.
+
+    The previous host subprocess inherited the application's environment and
+    did not implement OS/network isolation. No configuration flag can enable
+    it. Preserve the interface and execution records for a future certified
+    isolated runner.
     """
     
     def __init__(
@@ -103,7 +97,7 @@ class SandboxExecutor:
         work_dir: Optional[str] = None,
     ):
         self._policy = policy
-        self._work_dir = work_dir or tempfile.mkdtemp()
+        self._work_dir = work_dir
         self._executions: Dict[str, ExecutionResult] = {}
         
         # Set default limits based on policy
@@ -147,103 +141,16 @@ class SandboxExecutor:
         limits: Optional[ResourceLimit] = None,
         timeout: Optional[int] = None,
     ) -> ExecutionResult:
-        """
-        Execute plugin code in sandbox.
-        
-        Args:
-            plugin_id: Plugin identifier
-            version: Plugin version
-            code: Code to execute
-            language: Programming language (python, javascript)
-            input_data: Input data for execution
-            limits: Custom resource limits
-            timeout: Execution timeout in seconds
-        
-        Returns:
-            ExecutionResult with output and metrics
-        """
+        """Return a recorded, honest refusal without running or storing submitted source."""
         execution_id = f"exec_{uuid.uuid4().hex[:12]}"
-        
         result = ExecutionResult(
-            execution_id=execution_id,
-            status=ExecutionStatus.RUNNING,
-            plugin_id=plugin_id,
-            version=version,
+            execution_id=execution_id, status=ExecutionStatus.FAILED,
+            plugin_id=plugin_id, version=version, completed_at=datetime.now(timezone.utc),
+            return_code=1, error_message="Third-party code execution requires a certified isolated runner",
         )
-        
         self._executions[execution_id] = result
-        
-        # Apply limits
-        effective_limits = limits or self._default_limits.get(self._policy, ResourceLimit())
-        effective_timeout = timeout or effective_limits.max_execution_seconds
-        
-        try:
-            # Create temporary directory for execution
-            with tempfile.TemporaryDirectory(dir=self._work_dir) as tmpdir:
-                # Write code to file
-                if language == "python":
-                    code_file = os.path.join(tmpdir, "main.py")
-                elif language == "javascript":
-                    code_file = os.path.join(tmpdir, "main.js")
-                else:
-                    raise ValueError(f"Unsupported language: {language}")
-                
-                with open(code_file, "w") as f:
-                    f.write(code)
-                
-                # Write input data
-                if input_data:
-                    input_file = os.path.join(tmpdir, "input.json")
-                    with open(input_file, "w") as f:
-                        json.dump(input_data, f)
-                
-                # Build command
-                cmd = self._build_command(language, code_file, tmpdir, effective_limits)
-                
-                # Execute with timeout
-                start_time = datetime.now(timezone.utc)
-                
-                try:
-                    process = subprocess.Popen(
-                        cmd,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        cwd=tmpdir,
-                        env=self._build_environment(effective_limits),
-                    )
-                    
-                    stdout, stderr = process.communicate(timeout=effective_timeout)
-                    
-                    result.stdout = stdout.decode("utf-8", errors="replace")
-                    result.stderr = stderr.decode("utf-8", errors="replace")
-                    result.return_code = process.returncode
-                    
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    result.status = ExecutionStatus.TIMEOUT
-                    result.error_message = f"Execution timed out after {effective_timeout} seconds"
-                
-                # Calculate duration
-                result.completed_at = datetime.now(timezone.utc)
-                result.duration_ms = int(
-                    (result.completed_at - start_time).total_seconds() * 1000
-                )
-                
-                # Set final status
-                if result.status == ExecutionStatus.RUNNING:
-                    if result.return_code == 0:
-                        result.status = ExecutionStatus.COMPLETED
-                    else:
-                        result.status = ExecutionStatus.FAILED
-                        result.error_message = result.stderr or "Execution failed"
-        
-        except Exception as e:
-            result.status = ExecutionStatus.FAILED
-            result.error_message = str(e)
-            result.completed_at = datetime.now(timezone.utc)
-        
         return result
-    
+
     def execute_strategy(
         self,
         plugin_id: str,
@@ -252,105 +159,13 @@ class SandboxExecutor:
         market_data: Dict[str, Any],
         parameters: Dict[str, Any],
     ) -> Dict[str, Any]:
-        """
-        Execute a trading strategy.
-        
-        Returns strategy signals and analysis.
-        """
-        code = f"""
-import json
+        """Apply the same boundary; do not substitute a canned strategy."""
+        result = self.execute(plugin_id, version, strategy_code, input_data={
+            "market_data": market_data, "parameters": parameters,
+        })
+        return {"success": False, "error": result.error_message,
+                "execution_id": result.execution_id}
 
-def execute_strategy(market_data, parameters):
-    # Strategy logic here
-    signals = []
-    
-    # Example: Simple RSI strategy
-    rsi = market_data.get('rsi', 50)
-    price = market_data.get('price', 0)
-    
-    if rsi < 30:
-        signals.append({{'action': 'BUY', 'confidence': 0.8, 'price': price}})
-    elif rsi > 70:
-        signals.append({{'action': 'SELL', 'confidence': 0.8, 'price': price}})
-    
-    return {{
-        'signals': signals,
-        'indicators': {{'rsi': rsi}},
-        'timestamp': market_data.get('timestamp')
-    }}
-
-if __name__ == '__main__':
-    import sys
-    import json
-    
-    # Read market data
-    with open('input.json', 'r') as f:
-        data = json.load(f)
-    
-    result = execute_strategy(data['market_data'], data['parameters'])
-    
-    with open('output.json', 'w') as f:
-        json.dump(result, f)
-"""
-        
-        # Write input
-        input_data = {
-            "market_data": market_data,
-            "parameters": parameters,
-        }
-        
-        result = self.execute(
-            plugin_id=plugin_id,
-            version=version,
-            code=code,
-            language="python",
-            input_data=input_data,
-        )
-        
-        if result.status == ExecutionStatus.COMPLETED:
-            # Try to parse output
-            try:
-                # This would read from the actual output file
-                return {"success": True, "result": {}}
-            except:
-                return {"success": False, "error": "Failed to parse output"}
-        
-        return {"success": False, "error": result.error_message}
-    
-    def _build_command(
-        self,
-        language: str,
-        code_file: str,
-        work_dir: str,
-        limits: ResourceLimit,
-    ) -> List[str]:
-        """Build execution command"""
-        if language == "python":
-            return [
-                "python3",
-                "-u",  # Unbuffered
-                code_file,
-            ]
-        elif language == "javascript":
-            return ["node", code_file]
-        
-        return [code_file]
-    
-    def _build_environment(self, limits: ResourceLimit) -> Dict[str, str]:
-        """Build restricted environment variables"""
-        env = os.environ.copy()
-        
-        # Restrict paths
-        if limits.allowed_paths:
-            env["PATH"] = ":".join(limits.allowed_paths)
-        
-        # Disable network (remove HTTP_PROXY, HTTPS_PROXY, etc.)
-        if limits.max_network_calls == 0:
-            for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
-                env.pop(key, None)
-        
-        return env
-    
     def get_execution(self, execution_id: str) -> Optional[ExecutionResult]:
         """Get execution result by ID"""
         return self._executions.get(execution_id)

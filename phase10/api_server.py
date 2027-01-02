@@ -86,7 +86,7 @@ class APIServer:
     - Error handling
     """
     
-    def __init__(self, host: str = "0.0.0.0", port: int = 8080):
+    def __init__(self, host: str = "127.0.0.1", port: int = 8080):
         self._host = host
         self._port = port
         self._endpoints: Dict[str, List[APIEndpoint]] = {}
@@ -536,5 +536,5 @@ class APIServer:
 
 # Example usage
 if __name__ == "__main__":
-    server = APIServer(host="0.0.0.0", port=8080)
+    server = APIServer(port=8080)
     asyncio.run(server.start())
