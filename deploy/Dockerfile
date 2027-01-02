@@ -1,7 +1,11 @@
 FROM python:3.11-slim
 
 # Security: Create non-root user
-RUN groupadd -r smartpip && useradd -r -g smartpip smartpip
+# ConfigService initializes its local encryption key under ~/.smartpip.
+# A system user without an owned home cannot start the application.
+RUN groupadd -r smartpip && useradd -r -g smartpip -m -d /home/smartpip -s /usr/sbin/nologin smartpip \
+    && chmod 700 /home/smartpip
+ENV HOME=/home/smartpip
 
 WORKDIR /app
 
@@ -42,4 +46,4 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
 
 # Run application with security considerations
 # PORT is read from environment, defaults to 8080
-CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8080} --workers 1 --limit-concurrency 100"]
+CMD ["sh", "-c", "umask 077; exec uvicorn main:app --host 0.0.0.0 --port ${PORT:-8080} --workers 1 --limit-concurrency 100"]

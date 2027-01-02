@@ -145,16 +145,28 @@ jobs:
           docker run --network none -d --name smartpip-rc4-smoke \
             -e ENVIRONMENT=testing -e TESTING=true -e LIVE_TRADING_ENABLED=false \
             -e DERIV_API_TOKEN= -e DERIV_ACCOUNT_ID= -e DERIV_DEMO_ONLY=true smartpip-rc4:ci
-          trap 'docker rm -f smartpip-rc4-smoke >/dev/null' EXIT
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              docker inspect --format 'Container state: {{.State.Status}} exit={{.State.ExitCode}}' smartpip-rc4-smoke
+              docker logs --tail 100 smartpip-rc4-smoke
+            fi
+            docker rm -f smartpip-rc4-smoke >/dev/null
+            exit "$status"
+          }
+          trap cleanup EXIT
+          ready=false
           for attempt in $(seq 1 90); do
-            if docker exec smartpip-rc4-smoke curl --fail --silent http://127.0.0.1:8080/api/health >/dev/null; then break; fi
+            test "$(docker inspect --format '{{.State.Running}}' smartpip-rc4-smoke)" = true
+            if docker exec smartpip-rc4-smoke curl --fail --silent http://127.0.0.1:8080/api/health >/dev/null; then ready=true; break; fi
             sleep 2
           done
+          test "$ready" = true
           docker exec smartpip-rc4-smoke python -c 'import json,urllib.request; r=json.load(urllib.request.urlopen("http://127.0.0.1:8080/api/health",timeout=5)); assert r["scope"]=="process_liveness" and r["execution_allowed"] is False'
           test "$(docker exec smartpip-rc4-smoke curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/readiness)" = 503
           test "$(docker exec smartpip-rc4-smoke curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8080/api/trade)" = 401
           test "$(docker exec smartpip-rc4-smoke id -u)" != 0
-          docker exec smartpip-rc4-smoke sh -c 'test ! -d /app/.git && test ! -f /app/.env'
+          docker exec smartpip-rc4-smoke sh -c 'test ! -d /app/.git && test ! -f /app/.env && test -w "$HOME" && test "$(stat -c %a "$HOME/.smartpip/config.key")" = 600'
       - name: Login to container registry on main
         if: github.ref == 'refs/heads/main' && github.event_name == 'push'
         uses: docker/login-action@v3
