@@ -102,20 +102,23 @@ export function RiskControls({account,risk,busy,onSave}:{account:VerifiedAccount
   </Panel>;
 }
 
-function AccountPortfolio({account, revision, onAccounts}:{account:VerifiedAccount;revision:number;onAccounts:()=>void}) {
+function useAccountLedger(account:VerifiedAccount|undefined,revision:number|undefined,enabled:boolean) {
+  const accountId=account?.account_id, environment=account?.account_type, currency=account?.currency;
   const [snapshot,setSnapshot]=useState<LedgerSnapshot|null>(null);
   const [error,setError]=useState<string|null>(null);
   const [loading,setLoading]=useState(true);
   const [refresh,setRefresh]=useState(0);
   useEffect(()=>{
+    setSnapshot(null);setError(null);setLoading(true);
+    if(!enabled||!accountId||revision===undefined)return;
     let active=true;
     const load=async()=>{
       try {
-        const response=await api.accountContext.orders(account.account_id);
+        const response=await api.accountContext.orders(accountId);
         if(!active)return;
         const data=response.data;
-        if(!data || data.account_id!==account.account_id || data.environment!==account.account_type ||
-          data.currency!==account.currency || data.revision!==revision) {
+        if(!data || data.account_id!==accountId || data.environment!==environment ||
+          data.currency!==currency || data.revision!==revision) {
           setSnapshot(null);setError(response.error??'Account changed; refresh account selection.');
         } else {setSnapshot(data);setError(null)}
       } catch {if(active){setSnapshot(null);setError('Order ledger unavailable.')}}
@@ -123,11 +126,19 @@ function AccountPortfolio({account, revision, onAccounts}:{account:VerifiedAccou
     };
     void load();const timer=window.setInterval(()=>void load(),20000);
     return()=>{active=false;window.clearInterval(timer)};
-  },[account.account_id,account.account_type,account.currency,revision,refresh]);
+  },[accountId,environment,currency,revision,refresh,enabled]);
+  // React effects run after render. Prevent an old account's records from
+  // flashing during a switch or an identity/revision change.
+  const scoped=enabled&&snapshot?.account_id===accountId&&snapshot?.environment===environment&&snapshot?.currency===currency&&snapshot?.revision===revision?snapshot:null;
+  return {snapshot:scoped,error,loading,refresh:()=>{setLoading(true);setRefresh(n=>n+1)}};
+}
+type AccountLedgerState=ReturnType<typeof useAccountLedger>;
+function AccountPortfolio({account, ledger, onAccounts}:{account:VerifiedAccount;ledger:AccountLedgerState;onAccounts:()=>void}) {
+  const {snapshot,error,loading,refresh}=ledger;
   const money=(value:number|null|undefined)=>value==null||!Number.isFinite(value)?'—':`${account.currency} ${value.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})}`;
   return <div className="workspace"><div className="workspace-title"><div><h1>Portfolio</h1><p>{account.account_type.toUpperCase()} · {account.account_id} · {account.currency}</p></div><button className="secondary-button" onClick={onAccounts}>Account selection</button></div>
     <div className="metric-strip"><div><small>Verified balance snapshot</small><b><AccountBalance account={account}/></b></div><div><small>Recorded realized P&amp;L</small><b className={(snapshot?.recorded_realized_pnl??0)<0?'negative-text':(snapshot?.recorded_realized_pnl??0)>0?'positive-text':''}>{money(snapshot?.recorded_realized_pnl)}</b></div><div><small>Known open exposure</small><b>{money(snapshot?.known_open_exposure)}</b></div><div><small>Unresolved submissions</small><b>{snapshot?.unresolved_submissions??'—'}</b></div></div>
-    <Panel title="Order and settlement history" action={<button className="icon-button" aria-label="Refresh order ledger" onClick={()=>{setLoading(true);setRefresh(n=>n+1)}}><RefreshCw size={16}/></button>}>
+    <Panel title="Order and settlement history" action={<button className="icon-button" aria-label="Refresh order ledger" onClick={refresh}><RefreshCw size={16}/></button>}>
       <div className="panel-body"><p className="muted">SmartPip recorded orders only. Full broker history is not certified; research and paper records are excluded.</p>
       {loading&&!snapshot?<p role="status">Checking recorded orders…</p>:error?<p role="alert" className="warning-text">{error}</p>:!snapshot?.orders.length?<div className="chart-empty"><Activity size={25}/><b>No recorded orders for this account</b><span>External broker history is not represented here.</span></div>:<>
       <p className="muted">Showing {snapshot.orders.length} of {snapshot.total_orders} recorded orders</p>
@@ -148,6 +159,7 @@ export function EndUserDashboard({view,user,ticks,marketData,feed,now,account,on
   const [error,setError]=useState<string|null>(null);
   const [scannerQuery,setScannerQuery]=useState('');
   const selected=account?.accounts.find(a=>a.account_id===account.selected_account_id);
+  const ledger=useAccountLedger(selected,account?.revision,['trade','automation','portfolio'].includes(view));
   useEffect(()=>{setToken('')},[view,selected?.account_id]);
   useEffect(()=>{
     if(!['trade','scanner','automation'].includes(view)) return;
@@ -166,13 +178,13 @@ export function EndUserDashboard({view,user,ticks,marketData,feed,now,account,on
 
   const connectSession=()=>{const credential=token.trim();setToken('');
     if(selected&&account&&credential)void accountAction(()=>api.accountContext.connectSession(selected.account_id,account.revision,credential));};
-  const connected=Boolean(account?.broker_session_connected&&account.session_checked_at&&now-Date.parse(account.session_checked_at)<=45000);
+  const connected=Boolean(account?.broker_session_connected&&account.session_checked_at&&account.session_expires_at&&now<Date.parse(account.session_expires_at)&&now-Date.parse(account.session_checked_at)<=45000);
 
   if(view==='trade') return <div className="trade-layout">
     <Watchlist ticks={ticks} marketData={marketData} now={now} select={onSwitchSymbol}/>
     <div className="chart-column"><MarketChart ticks={ticks} feed={feed} reconnect={onReconnect}/><DigitFlow ticks={ticks}/></div>
     <div className="order-column"><Intelligence signal={signal} ticks={ticks} feed={feed} error={signalError} now={now}/><OrderTicket account={selected} onAccounts={onAccounts}/></div>
-    <Panel title="Positions & orders" className="positions-panel" action={<span className="muted">{selected?selected.account_type.toUpperCase():'PREVIEW'}</span>}><div className="table-wrap"><table><thead><tr><th>Contract</th><th>Market</th><th>Stake</th><th>Status</th><th>Settlement</th></tr></thead><tbody><tr><td colSpan={5} className="empty-row">No certified broker ledger available for this workspace.</td></tr></tbody></table></div></Panel>
+    <Panel title="Recorded positions & orders" className="positions-panel" action={<span className="muted">{selected?selected.account_type.toUpperCase():'PREVIEW'}</span>}><div className="table-wrap"><table><thead><tr><th>Contract</th><th>Market</th><th>Stake</th><th>Status</th><th>Settlement</th></tr></thead><tbody>{ledger.snapshot?.orders.length?ledger.snapshot.orders.slice(0,20).map(order=><tr key={order.order_key}><td>{order.contract_type}</td><td>{marketLabel(order.market)}</td><td className="number">{selected?.currency} {order.accepted_stake??order.requested_stake}</td><td>{order.order_state.replace(/_/g,' ')}</td><td className="number">{order.actual_payout==null?'—':selected?.currency+' '+order.actual_payout}</td></tr>):<tr><td colSpan={5} className="empty-row">{!selected?'Select a verified account to inspect recorded orders.':ledger.error?'Order ledger unavailable.':ledger.loading?'Checking recorded orders…':'No SmartPip recorded orders for this account.'}</td></tr>}</tbody></table></div></Panel>
   </div>;
   if(view==='scanner') return <div className="workspace"><div className="workspace-title"><div><h1>Market scanner</h1><p>Configured synthetic indices · live public ticks and instrument-matched intelligence</p></div><button className="secondary-button" onClick={onReconnect}><RefreshCw size={15}/>Reconnect feed</button></div><Panel title="Instrument watch" action={<span className="state-pill">READ ONLY</span>}><div className="search-wrap"><Search size={16}/><input aria-label="Filter scanner" placeholder="Filter instruments" value={scannerQuery} onChange={e=>setScannerQuery(e.target.value)}/></div><div className="table-wrap"><table><thead><tr><th>Instrument</th><th>Price</th><th>Market data</th><th>Qualification</th><th/></tr></thead><tbody>{markets.filter(([s,n])=>(s+' '+n).toLowerCase().includes(scannerQuery.toLowerCase())).map(([s,n])=><tr key={s}><td><b>{n}</b><small>{s}</small></td><td className="number">{marketData[s]?marketPrice(marketData[s]):'—'}</td><td>{marketData[s]?.error?'Unavailable':marketData[s]?feedState(marketData[s],now):'Waiting'}</td><td className="warning-text">Not certified</td><td><button className="secondary-button" onClick={()=>{onSwitchSymbol(s);onTrade()}}>Open chart <ChevronRight size={14}/></button></td></tr>)}</tbody></table></div></Panel><Intelligence signal={signal} ticks={ticks} feed={feed} error={signalError} now={now}/></div>;
   if(view==='automation') return <div className="workspace">
@@ -182,7 +194,7 @@ export function EndUserDashboard({view,user,ticks,marketData,feed,now,account,on
       <div className="no-signal"><LockKeyhole size={20}/><div><b>Broker automation unavailable</b><span>Customer order lifecycle and worker certification are pending.</span></div></div>
       <dl className="definition-list"><div><dt>Selected account</dt><dd>{selected?.account_type.toUpperCase()??'None'}</dd></div>
         <div><dt>Server state</dt><dd>{account?.automation_state?.replace(/_/g,' ')??'Unavailable'}</dd></div>
-        <div><dt>Broker connection</dt><dd>{connected?'Read-only connected':'Not connected'}</dd></div><div><dt>Reconciliation</dt><dd>{account?.reconciliation_state?.replace(/_/g,' ')??'Unavailable'}</dd></div><div><dt>Order execution</dt><dd>Blocked</dd></div></dl>
+        <div><dt>Broker connection</dt><dd>{connected?'Read-only connected':'Not connected'}</dd></div><div><dt>Reconciliation</dt><dd>{account?.reconciliation_state?.replace(/_/g,' ')??'Unavailable'}</dd></div><div><dt>Recorded open contracts</dt><dd>{ledger.snapshot?ledger.snapshot.orders.filter(o=>o.order_state==='open').length+(ledger.snapshot.total_orders>ledger.snapshot.orders.length?' (recent)':''):'—'}</dd></div><div><dt>Unresolved submissions</dt><dd>{ledger.snapshot?.unresolved_submissions??'—'}</dd></div><div><dt>Order execution</dt><dd>Blocked</dd></div></dl>
       {selected&&account?<div className="account-form">
         {account.emergency_stopped_at?<><p className="negative-text">Emergency stop saved · {new Date(account.emergency_stopped_at).toLocaleString()}</p><button className="secondary-button" disabled={busy} onClick={()=>void accountAction(()=>api.accountContext.resetStop(selected.account_id))}>Clear stop latch</button></>:<button className="primary-button" disabled={busy} onClick={()=>void accountAction(()=>api.accountContext.emergencyStop(selected.account_id))}>Emergency stop</button>}
         <p className="muted panel-note">The stop latch persists across account verification. Clearing it does not start automation or grant broker access.</p>
@@ -191,14 +203,17 @@ export function EndUserDashboard({view,user,ticks,marketData,feed,now,account,on
     </div></Panel>
     {selected&&account?<RiskControls key={`${selected.account_id}:${account.revision}`} account={selected} risk={account.risk} busy={busy} onSave={risk=>void accountAction(()=>api.accountContext.saveRisk(selected.account_id,risk))}/>:<Panel title="Account risk preferences"><div className="panel-body"><p className="muted">Verify and select a Deriv account to manage its own risk preferences.</p><button className="secondary-button" onClick={onAccounts}>Manage accounts</button></div></Panel>}
     </div><Intelligence signal={signal} ticks={ticks} feed={feed} error={signalError} now={now}/></div>;
-  if(view==='portfolio'&&selected&&account) return <AccountPortfolio key={`${selected.account_id}:${account.revision}`} account={selected} revision={account.revision} onAccounts={onAccounts}/>;
+  if(view==='portfolio'&&selected&&account) return <AccountPortfolio key={`${selected.account_id}:${account.revision}`} account={selected} ledger={ledger} onAccounts={onAccounts}/>;
   if(view==='portfolio') return <div className="workspace"><div className="workspace-title"><div><h1>Portfolio</h1><p>{selected?selected.account_type.toUpperCase()+' · '+selected.currency:'No verified account selected'}</p></div><button className="secondary-button" onClick={onAccounts}>Account selection</button></div><div className="metric-strip"><div><small>Verified balance snapshot</small><b><AccountBalance account={selected}/></b></div><div><small>Realized P&amp;L</small><b>—</b></div><div><small>Open exposure</small><b>—</b></div><div><small>Drawdown</small><b>—</b></div></div><Panel title="Account performance"><div className="chart-empty"><Activity size={28}/><b>Reconciled broker history unavailable</b><span>Legacy journal and paper results will not be aggregated as real trading performance.</span></div></Panel></div>;
   if(view==='research') return <div className="workspace"><div className="workspace-title"><div><h1>Research</h1><p>Experimental analysis, evidence and historical research</p></div></div>{user?research:<Panel title="Private research"><div className="panel-body"><p>Sign in to access account-scoped research records.</p><button className="primary-button" onClick={onSignIn}>Sign in</button></div></Panel>}</div>;
   return <div className="workspace"><div className="workspace-title"><div><h1>Settings</h1><p>Broker account verification and profile</p></div></div><div className="two-panel"><Panel title="SmartPip account"><div className="panel-body"><dl className="definition-list"><div><dt>Profile</dt><dd>{user?.email??'Signed out'}</dd></div><div><dt>Environment</dt><dd>{selected?selected.account_type.toUpperCase()+' preview':'Public preview'}</dd></div><div><dt>Session</dt><dd>Read only</dd></div></dl>{!user&&<button className="primary-button" onClick={onSignIn}>Sign in to verify accounts</button>}</div></Panel><Panel title="Deriv accounts"><div className="panel-body">
     <p className="muted">Verify ownership and balance using Deriv's account discovery endpoint. The token is not stored. Verified account ownership is saved securely; balance snapshots expire in five minutes. No order execution is enabled by SmartPip.</p>
-    {user&&<form onSubmit={discover} className="account-form"><label htmlFor="deriv-token">Deriv personal access token</label><input id="deriv-token" type="password" autoComplete="off" value={token} onChange={e=>setToken(e.target.value)} placeholder="Enter token for verification" required/><button type="submit" className="primary-button" disabled={busy||!token.trim()}>{busy?'Checking…':'Verify Deriv accounts'}</button>{selected&&account?.broker_session_available&&!connected&&<button type="button" className="secondary-button" disabled={busy||!token.trim()} onClick={connectSession}>Connect selected {selected.account_type} session (read only)</button>}</form>}
+    {user&&<form onSubmit={discover} className="account-form"><label htmlFor="deriv-token">Deriv personal access token</label><input id="deriv-token" type="password" autoComplete="off" value={token} onChange={e=>setToken(e.target.value)} placeholder="Enter token for verification" required/><button type="submit" className="primary-button" disabled={busy||!token.trim()}>{busy?'Checking…':'Verify Deriv accounts'}</button>{selected&&account?.broker_session_available&&!connected&&account.broker_session_state!=='connecting'&&<button type="button" className="secondary-button" disabled={busy||!token.trim()} onClick={connectSession}>Connect selected {selected.account_type} session (read only)</button>}</form>}
     {(error||accountError)&&<p role="alert" className="warning-text">{error||accountError}</p>}
     {selected&&connected&&<p role="status" className="positive-text">Read-only broker session connected · {account?.reconciliation_state?.replace(/_/g,' ')}</p>}
+    {selected&&account?.broker_session_state==='connecting'&&<p role="status">Broker authorization in progress on the session-owning server.</p>}
+    {selected&&account?.broker_session_state==='reauthorization_required'&&<p role="status" className="warning-text">Session expired. Enter a fresh Deriv credential to reconnect, or verify accounts again if needed.</p>}
+    {selected&&account&&(connected||account.broker_session_state==='connecting')&&<><button className="secondary-button" disabled={busy} onClick={()=>void accountAction(()=>api.accountContext.revokeSession(selected.account_id,account.revision))}>Revoke broker session</button><p className="muted panel-note">Revokes SmartPip access across servers. To revoke the token itself, use your Deriv account settings. Renewal requires fresh authorization.</p></>}
     {selected&&!account?.broker_session_available&&<p className="muted">Broker session connection is not enabled on this deployment.</p>}
     {account?.accounts.map(a=><button key={a.account_id} className={`account-choice ${selected?.account_id===a.account_id?'selected':''}`} disabled={busy||a.status!=='active'} onClick={()=>void accountAction(()=>api.accountContext.select(a.account_id))}><span className={a.account_type==='real'?'mode real':'mode'}>{a.account_type.toUpperCase()}</span><span className="grow"><b>{a.account_id}</b><small>{a.status} · verified snapshot</small></span><AccountBalance account={a}/></button>)}
     {account?.accounts.length?<button className="secondary-button" disabled={busy} onClick={()=>void accountAction(()=>api.accountContext.disconnect())}>Clear verified accounts</button>:<div className="no-signal"><WifiOff size={18}/><span>No verified broker accounts</span></div>}

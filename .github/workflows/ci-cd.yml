@@ -51,10 +51,25 @@ jobs:
           done
           curl --fail --silent http://127.0.0.1:4173/ >/dev/null
           node qa/rc4-browser.cjs
+      - name: Authenticated workspace checks (non-executing fixtures)
+        env:
+          VITE_SUPABASE_URL: https://rc4-fixture.supabase.co
+          VITE_SUPABASE_ANON_KEY: fixture-only
+          VITE_API_URL: https://rc4-api.invalid
+        run: |
+          npm run dev -- --host 127.0.0.1 --port 4174 &
+          fixture_pid=$!
+          trap 'kill "$fixture_pid"' EXIT
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:4174/ >/dev/null; then break; fi
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:4174/ >/dev/null
+          node qa/rc4-authenticated-browser.cjs
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: rc4-public-browser-evidence
+          name: rc4-browser-evidence
           path: artifacts/rc4-browser/
 
   backend:
@@ -110,6 +125,7 @@ jobs:
             psql -v ON_ERROR_STOP=1 -f "$migration"
           done
           psql -v ON_ERROR_STOP=1 -f qa/rc4-db-assertions.sql
+          bash qa/rc4-db-session-race.sh
 
   build:
     needs: [frontend, backend, database]

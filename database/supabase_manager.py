@@ -46,6 +46,14 @@ class SupabaseManager:
             raise ValueError("Unsupported account context action")
         return await self._secure_rpc("smartpip_account_context", {**arguments, "p_action": action, "p_user_id": user_id})
 
+    async def broker_session(self, action: str, user_id: str, account_id: str, revision: int, **arguments) -> dict:
+        """Service-owned transactional lease. Credentials never enter the RPC."""
+        if action not in {"acquire", "check", "heartbeat", "status", "release", "revoke"}:
+            raise ValueError("Unsupported broker session action")
+        return await self._secure_rpc("smartpip_broker_session", {
+            **arguments, "p_action": action, "p_user_id": user_id, "p_account_id": account_id, "p_revision": revision,
+        })
+
     async def order_ledger(self, action: str, user_id: str, account_id: str, **arguments) -> dict:
         """Server-side durable ledger; no broker requests or user-supplied principal."""
         if action not in {"list", "pending", "request", "submit", "ambiguous", "acknowledge", "settle", "reject", "expire"}:
@@ -79,7 +87,7 @@ class SupabaseManager:
             async with httpx.AsyncClient(timeout=3.0, follow_redirects=False) as client:
                 response = await client.get(
                     f"{self.url.rstrip('/')}/rest/v1/broker_connections",
-                    params={"select": "id,verified_at,emergency_stopped_at", "limit": 0},
+                    params={"select": "id,verified_at,emergency_stopped_at,session_lease_id", "limit": 0},
                     headers=self.headers,
                 )
                 response.raise_for_status()
@@ -87,7 +95,7 @@ class SupabaseManager:
                     return "unavailable"
                 ledger = await client.get(
                     f"{self.url.rstrip('/')}/rest/v1/trades",
-                    params={"select": "id,order_state,order_key,owner_id", "limit": 0},
+                    params={"select": "id,order_state,order_key,owner_id,account_session_lease_id", "limit": 0},
                     headers=self.headers,
                 )
                 ledger.raise_for_status()

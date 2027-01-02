@@ -27,9 +27,12 @@ class SelectRequest(BaseModel):
     account_id: str = Field(min_length=1, max_length=100)
 
 
-class SessionRequest(SelectRequest):
+class SessionScopeRequest(SelectRequest):
     model_config = ConfigDict(extra="forbid")
     revision: int = Field(ge=0, strict=True)
+
+
+class SessionRequest(SessionScopeRequest):
     token: SecretStr = Field(min_length=1, max_length=4096)
 
 
@@ -224,6 +227,14 @@ def setup_account_routes(app: FastAPI, storage: SupabaseManager | None = None, r
             return await context(result, uid)
         except (RuntimeError, ValueError, TypeError, TimeoutError, OSError):
             raise HTTPException(503, "Read-only broker session could not be verified; refresh account selection") from None
+
+    @app.post("/api/account-context/session/revoke")
+    async def revoke_session(payload: SessionScopeRequest, request: Request):
+        uid = principal(request)
+        try:
+            return await context(await account_runtime.revoke(uid, payload.account_id, payload.revision), uid)
+        except (RuntimeError, ValueError, TypeError, TimeoutError, OSError):
+            raise HTTPException(503, "Broker session revocation could not be confirmed; refresh account selection") from None
 
     async def mutate(request, action, **kwargs):
         uid = principal(request)

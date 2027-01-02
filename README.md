@@ -1,6 +1,6 @@
 # SmartPip Trader v4.0
 
-> **RC4 Phase 12 draft — read-only containment.** The candidate provides a public market terminal and authenticated, durable account ownership and expiring Deriv account discovery snapshots, account-specific risk preferences and emergency-stop state (migration not applied to production). An account-owned durable order ledger migration and read-only portfolio are included; a revision-fenced read-only account runtime and fixture-only adapter/ledger integration are implemented; live execution and full reconciliation are not certified. Broker sessions, orders, real trading and automation are not certified or enabled. Production eligibility is explicitly blocked by deploy/rc4-release.json; previews emit /release-info.json. Do not promote to production until the release blockers in [Phase 12 evidence](docs/phase12/RELEASE-CANDIDATE.md) are resolved. Historical feature lists and API examples below describe the existing codebase, not certified customer access. The authoritative backend and account authorization boundaries are documented in Phase 12.
+> **RC4 Phase 12 draft — read-only containment.** The candidate provides a public market terminal and authenticated, durable account ownership and expiring Deriv account discovery snapshots, account-specific risk preferences and emergency-stop state (migration not applied to production). An account-owned durable order ledger migration and read-only portfolio are included; a database-leased, revision-fenced read-only account runtime and fixture-only adapter/ledger integration are implemented; live execution and full reconciliation are not certified. Broker sessions, orders, real trading and automation are not certified or enabled. Production eligibility is explicitly blocked by deploy/rc4-release.json; previews emit /release-info.json. Do not promote to production until the release blockers in [Phase 12 evidence](docs/phase12/RELEASE-CANDIDATE.md) are resolved. Historical feature lists and API examples below describe the existing codebase, not certified customer access. The authoritative backend and account authorization boundaries are documented in Phase 12.
 
 **AI-powered trading platform for Deriv Volatility Indices** — React frontend, FastAPI backend, Supabase edge functions, ensemble ML, and institutional-grade risk management.
 
@@ -25,7 +25,7 @@
 
 ## Deployment architecture
 
-The Vite/React frontend is deployed as a static application (for example on Vercel). The FastAPI trading backend is a separate long-running service (for example Render/Fly.io). Set `VITE_API_URL` in the frontend deployment to the backend origin. No authorized SmartPip Trader backend or Supabase project is currently identified, and external setup is intentionally pending. Keep `DERIV_API_TOKEN` strictly server-side; it must never be a `VITE_*` variable.
+The Vite/React frontend is deployed as a static application (for example on Vercel). The FastAPI trading backend is a separate long-running service (for example Render/Fly.io). Set `VITE_API_URL` in the frontend deployment to the backend origin. No authorized SmartPip Trader backend or Supabase project is currently identified, and external setup is intentionally pending. Keep `DERIV_API_TOKEN` strictly server-side; it must never be a `VITE_*` variable. Customer tokens are not persisted; the shared broker lease is scoped to the verified account and revision and expires on missed broker-verified heartbeats. Revocation is durable across backend instances. Deriv OAuth does not provide third-party refresh tokens; renewal requires fresh authorization. See the Phase 12 evidence for staging and upstream-revocation limitations.
 
 ## Quick start
 
@@ -45,7 +45,8 @@ open http://localhost:8000
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `DERIV_API_TOKEN` | — | Server-side Deriv API token (Read + Trade); never expose to Vite |
-| `DERIV_APP_ID` | 1089 | Deriv application ID |
+| `DERIV_APP_ID` | — | Registered Deriv application ID required for account verification and connection |
+| `SMARTPIP_BROKER_READONLY_SESSIONS_ENABLED` | false | Enable only in separately authorized read-only staging; cannot enable purchases |
 | `BASE_AMOUNT` | 1.0 | Default stake per trade ($) |
 | `MIN_CONFIDENCE` | 70 | Minimum ML confidence to trade |
 | `STOP_LOSS` | 50.0 | Daily stop loss ($) |

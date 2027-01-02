@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from ai_core.trade_approval import TradeApprover
 from core.connection import DerivConnection
@@ -41,6 +41,7 @@ class Scope:
 @dataclass
 class Session:
     scope: Scope
+    lease_id: str
     connection: Any
     adapter: DerivExecutionAdapter
     balance: float
@@ -103,6 +104,7 @@ class AccountRuntime:
         self._fixture_execution = bool(fixture_execution and connection_factory is not None)
         self._factory = connection_factory or DerivConnection.for_verified_account
         self._available = connection_factory is not None or (os.getenv("SMARTPIP_BROKER_READONLY_SESSIONS_ENABLED", "").lower() == "true" and bool(os.getenv("DERIV_APP_ID")))
+        self._instance_id = str(uuid4())
         self._sessions: dict[str, Session] = {}
         # Bounded locks: no unbounded per-request principal dictionary.
         self._locks = [asyncio.Lock() for _ in range(64)]
@@ -139,10 +141,44 @@ class AccountRuntime:
             raise RuntimeUnavailable("Account context unavailable")
         return result
 
+    async def _lease(self, scope, action, lease_id=None, **details):
+        arguments = dict(details)
+        if lease_id is not None:
+            arguments.update(p_instance_id=self._instance_id, p_lease_id=lease_id)
+        result = await self.storage.broker_session(
+            action, scope.user_id, scope.account_id, scope.revision, **arguments)
+        if not isinstance(result, dict) or result.get("error_code"):
+            raise RuntimeUnavailable("Broker session lease unavailable or fenced")
+        return result
+
+    async def _release(self, scope, lease_id):
+        # Best effort on outage. Database expiry fences a dead process; a late
+        # release cannot remove a lease now owned by another instance.
+        try:
+            await self._lease(scope, "release", lease_id)
+        except (RuntimeError, ValueError, TypeError, OSError):
+            logger.warning("Broker session lease release unconfirmed; expiry applies")
+
     async def _close(self, uid):
         session = self._sessions.pop(uid, None)
         if session:
-            await session.connection.close()
+            try:
+                await session.connection.close()
+            finally:
+                await self._release(session.scope, session.lease_id)
+
+    async def revoke(self, uid, account_id, revision):
+        async with self._lock(uid):
+            scope = self._scope(uid, await self._context(uid), account_id)
+            if scope.revision != revision:
+                raise RuntimeUnavailable("Account selection changed; refresh")
+            # Must persist revocation before acknowledging it, even when the
+            # socket is hosted on another worker. No upstream revoke guessed.
+            result = await self._lease(scope, "revoke")
+            if result.get("released") is not True:
+                raise RuntimeUnavailable("Session revocation unavailable")
+            await self._close(uid)
+            return await self._context(uid)
 
     async def invalidate(self, uid):
         async with self._lock(uid):
@@ -158,6 +194,8 @@ class AccountRuntime:
         if (scope != session.scope or not session.connection.authorized
             or not session.connection.is_connected() or session.connection.account_id != scope.account_id):
             raise RuntimeUnavailable("Broker session no longer matches verified account")
+        if (await self._lease(scope, "check", session.lease_id)).get("owned") is not True:
+            raise RuntimeUnavailable("Broker session no longer owned")
         return context
 
     async def _balance(self, session):
@@ -172,6 +210,11 @@ class AccountRuntime:
             raise RuntimeUnavailable("Broker balance invalid")
         session.balance, session.checked_at = balance, time.time()
 
+    async def _heartbeat(self, session):
+        if (await self._lease(session.scope, "heartbeat", session.lease_id,
+            p_balance=session.balance, p_reconciliation=session.reconciliation)).get("owned") is not True:
+            raise RuntimeUnavailable("Broker session no longer owned")
+
     async def attach(self, uid, account_id, revision, token):
         if not self._available:
             raise RuntimeUnavailable("Read-only broker sessions have not been enabled")
@@ -185,7 +228,11 @@ class AccountRuntime:
                     raise RuntimeUnavailable("Broker session capacity reached")
                 self._reserved += 1
             connection = None
+            lease_id = str(uuid4())
             try:
+                result = await self._lease(scope, "acquire", lease_id)
+                if result.get("acquired") is not True:
+                    raise RuntimeUnavailable("Broker session already owned")
                 connection = self._factory(scope.account_id, scope.environment, token)
                 # Actual brokerage transport is always read-only. Explicit fixture
                 # injection may use the adapter purchase flow on a fake transport.
@@ -195,40 +242,75 @@ class AccountRuntime:
                 if not await connection.connect_verified():
                     raise RuntimeUnavailable("Broker session unavailable")
                 adapter = DerivExecutionAdapter(connection, read_only=not fixture)
-                session = Session(scope, connection, adapter, 0, 0)
+                session = Session(scope, lease_id, connection, adapter, 0, 0)
                 await self._assert_current(session)
                 await self._balance(session)
                 await self._assert_current(session)
+                await self._heartbeat(session)
                 self._sessions[uid] = session
                 return await self._context(uid)
             except BaseException:
-                if connection is not None:
-                    self._sessions.pop(uid, None)
-                    await connection.close()
+                try:
+                    if connection is not None:
+                        self._sessions.pop(uid, None)
+                        await connection.close()
+                finally:
+                    # Also release an unacknowledged acquisition if the database
+                    # committed before the response was lost. Exact IDs prevent
+                    # releasing a competing owner.
+                    await self._release(scope, lease_id)
                 raise
             finally:
                 async with self._capacity:
                     self._reserved -= 1
 
     async def status(self, uid, context):
+        # Load the durable observation, not process-local socket state. A
+        # load-balanced status request may hit a different worker.
+        unavailable = {"broker_session_available": self._available, "broker_session_connected": False,
+            "broker_session_state": "disconnected", "session_balance": None, "session_checked_at": None,
+            "session_expires_at": None, "reconciliation_state": "unavailable"}
+        if not self._available:
+            return unavailable
         async with self._lock(uid):
             session = self._sessions.get(uid)
-            if session:
-                try:
-                    if (self._scope(uid, context) != session.scope or not session.connection.authorized
-                        or not session.connection.is_connected() or time.time()-session.checked_at > 45):
-                        raise RuntimeUnavailable("Session no longer verified")
-                    return {"broker_session_available": self._available, "broker_session_connected": True, "session_balance": session.balance,
-                            "session_checked_at": _stamp(session.checked_at),
-                            "reconciliation_state": session.reconciliation}
-                except RuntimeUnavailable:
+            try:
+                scope = self._scope(uid, context)
+                if session and (scope != session.scope or not session.connection.authorized
+                    or not session.connection.is_connected() or time.time()-session.checked_at > 45):
                     await self._close(uid)
-            return {"broker_session_available": self._available, "broker_session_connected": False, "session_balance": None,
-                    "session_checked_at": None, "reconciliation_state": "unavailable"}
+                    session = None
+                if session:
+                    try:
+                        await self._assert_current(session)
+                    except (RuntimeError, ValueError, TypeError, OSError):
+                        # A stale local socket must not mask a newly acquired
+                        # remote lease for the same current account revision.
+                        await self._close(uid)
+                        session = None
+                result = await self._lease(scope, "status")
+                state = result.get("state")
+                if state not in {"connected", "connecting", "disconnected", "reauthorization_required"}:
+                    raise RuntimeUnavailable("Invalid session state")
+                connected = result.get("connected") is True
+                if connected != (state == "connected"):
+                    raise RuntimeUnavailable("Invalid session state")
+                balance = _number(result.get("balance")) if connected else None
+                if connected and (balance < 0 or balance > 1e15 or not result.get("checked_at")
+                    or not result.get("expires_at") or result.get("reconciliation") not in {"waiting","checked","attention_required"}):
+                    raise RuntimeUnavailable("Invalid session observation")
+                return {**unavailable, "broker_session_connected": connected, "broker_session_state": state,
+                    "session_balance": balance, "session_checked_at": result.get("checked_at") if connected else None,
+                    "session_expires_at": result.get("expires_at"), "reconciliation_state": result.get("reconciliation") if connected else "unavailable"}
+            except (RuntimeError, ValueError, TypeError, OSError):
+                if session:
+                    await self._close(uid)
+                return unavailable
 
     async def _ledger(self, session, action, key=None, details=None):
         scope = session.scope
-        arguments = {"p_details": {**(details or {}), "expected_revision": scope.revision}}
+        arguments = {"p_details": {**(details or {}), "expected_revision": scope.revision,
+            "lease_id": session.lease_id, "instance_id": self._instance_id}}
         if key is not None:
             arguments["p_order_key"] = str(key)
         result = await self.storage.order_ledger(action, scope.user_id, scope.account_id, **arguments)
@@ -307,6 +389,7 @@ class AccountRuntime:
             try:
                 await self._assert_current(session)
                 await self._balance(session)
+                await self._heartbeat(session)
                 pending = await self._ledger(session,"pending")
                 scope = session.scope
                 if any(pending.get(k) != v for k,v in {"account_id":scope.account_id,"environment":scope.environment,
@@ -336,6 +419,10 @@ class AccountRuntime:
                     except (RuntimeError, ValueError, TypeError, KeyError, TimeoutError, OSError, OverflowError):
                         blocked = True
                 session.reconciliation = "attention_required" if blocked or len(rows)>20 else "checked"
+                # A fresh broker observation, not a local timer, renews the lease.
+                await self._assert_current(session)
+                await self._balance(session)
+                await self._heartbeat(session)
             except (RuntimeError, ValueError, TypeError, KeyError, TimeoutError, OSError, OverflowError):
                 await self._close(uid)
 

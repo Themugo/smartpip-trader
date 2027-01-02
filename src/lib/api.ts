@@ -245,8 +245,10 @@ export interface AccountContext {
   expires_at: string | null;
   broker_session_available: boolean;
   broker_session_connected: boolean;
+  broker_session_state: 'connecting' | 'connected' | 'reauthorization_required' | 'disconnected';
   session_balance: number | null;
   session_checked_at: string | null;
+  session_expires_at: string | null;
   reconciliation_state: 'waiting' | 'checked' | 'attention_required' | 'unavailable';
   execution_allowed: false;
   automation_state: 'STOPPED' | 'EMERGENCY_STOPPED';
@@ -305,8 +307,12 @@ async function accountContextRequest(path = '', body?: Record<string, unknown>):
   const context = result.data;
   if (context && (!Number.isSafeInteger(context.revision) || context.revision < 0 ||
       !Array.isArray(context.accounts) || typeof context.broker_session_connected !== 'boolean' || context.execution_allowed !== false ||
+      !['connecting','connected','reauthorization_required','disconnected'].includes(context.broker_session_state) ||
+      context.broker_session_connected !== (context.broker_session_state==='connected') ||
+      (context.broker_session_state==='connecting' && (!context.session_expires_at || !Number.isFinite(Date.parse(context.session_expires_at)))) ||
       (context.broker_session_connected && (!context.broker_session_available || !Number.isFinite(context.session_balance) ||
         !context.session_checked_at || !Number.isFinite(Date.parse(context.session_checked_at)) ||
+        !context.session_expires_at || !Number.isFinite(Date.parse(context.session_expires_at)) || Date.parse(context.session_expires_at)<=Date.now() ||
         (context.session_balance??-1)<0 || Date.parse(context.session_checked_at)>Date.now()+2000 ||
         Date.now()-Date.parse(context.session_checked_at)>45000 ||
         !context.accounts.some(a=>a.account_id===context.selected_account_id&&a.status==='active'))) ||
@@ -322,6 +328,7 @@ export const api = {
     orders: accountOrders,
     discover: (token: string) => accountContextRequest('/discover', { token }),
     connectSession: (accountId: string, revision: number, token: string) => accountContextRequest('/session', { account_id: accountId, revision, token }),
+    revokeSession: (accountId: string, revision: number) => accountContextRequest('/session/revoke', { account_id: accountId, revision }),
     select: (accountId: string) => accountContextRequest('/select', { account_id: accountId }),
     disconnect: () => accountContextRequest('/disconnect', {}),
     saveRisk: (accountId: string, risk: RiskPreferences) => accountContextRequest('/risk', { account_id: accountId, risk }),

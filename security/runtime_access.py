@@ -17,6 +17,7 @@ CUSTOMER_PATHS = {
     ("GET", "/api/account-context/orders"),
     ("POST", "/api/account-context/discover"),
     ("POST", "/api/account-context/session"),
+    ("POST", "/api/account-context/session/revoke"),
     ("POST", "/api/account-context/select"),
     ("POST", "/api/account-context/disconnect"),
     ("POST", "/api/account-context/risk"),
